@@ -38,7 +38,6 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from logit_vm.backend import UQABackend
-from logit_vm.calibration import CountPrior
 from logit_vm.isa import Instruction, Program, WriteDelta, WriteOp
 from logit_vm.vm import LogitVM
 
@@ -298,7 +297,6 @@ class LiveUQAMemoryStore:
             if exists or turn.candidate_value is None:
                 return False, True
             did = self._next_doc_id
-            self._next_doc_id += 1
             prog = build_write_program(
                 action,
                 table=self.TABLE,
@@ -310,6 +308,7 @@ class LiveUQAMemoryStore:
             )
             self.vm.eval(prog, verify_types=True)
             self._key_to_doc_id[turn.entity_key] = did
+            self._next_doc_id += 1
             return True, False
 
         if action is MemoryAction.UPDATE_COMMIT:
@@ -331,7 +330,7 @@ class LiveUQAMemoryStore:
         # DELETE_COMMIT
         if not exists:
             return False, True
-        did = self._key_to_doc_id.pop(turn.entity_key)
+        did = self._key_to_doc_id[turn.entity_key]
         prog = build_write_program(
             action,
             table=self.TABLE,
@@ -342,36 +341,19 @@ class LiveUQAMemoryStore:
             value=None,
         )
         self.vm.eval(prog, verify_types=True)
+        del self._key_to_doc_id[turn.entity_key]
         return True, False
 
     def query_value(self, query: MemoryQuery) -> str | None:
-        """Execute calibrated `LogitVM` read (`SEEK_TERM` -> `SCORE_TEXT` -> `PROJECT`) on M_tau."""
-        if self.active_count == 0:
+        """Look up a resolved key exactly, as in the RL snapshot.
+
+        A paraphrase need not share any terms with the stored fact. Lexical
+        retrieval is for unresolved questions, not a gate on keyed rewards.
+        """
+        record = self.get_record(query.entity_key)
+        if record is None or record.get("entity_key") != query.entity_key:
             return None
-        # Exact key-filtered calibrated read through LogitVM + UQA BM25
-        self.vm.predicates["match_entity_key"] = lambda did: (
-            (doc := self.db.engine.get_document(self.TABLE, int(did))) is not None
-            and doc.get("entity_key") == query.entity_key
-        )
-        prog = Program.from_instructions(
-            [
-                Instruction.load_symbol("q", query.query_text),
-                Instruction.set_count_prior("c0", count_prior=CountPrior.exact(1.0, kappa=2.5)),
-                Instruction.seek_term("r0", "q", table=self.TABLE, field="body", top_k=50),
-                Instruction.filter_rel("r1", "r0", predicate_name="match_entity_key"),
-                Instruction.score_text(
-                    "r2", "r1", "q", table=self.TABLE, field="body", count_prior_reg="c0"
-                ),
-                Instruction.project("r3", "r2", table=self.TABLE, field="value"),
-                Instruction.halt(),
-            ]
-        )
-        state = self.vm.eval(prog, verify_types=True)
-        val_rel = state.registers["r3"]
-        if len(val_rel) == 0:
-            return None
-        top_val, _ = val_rel.top_k(1)[0]
-        return str(top_val)
+        return str(record["value"])
 
 
 class FastTransactionalSnapshot:

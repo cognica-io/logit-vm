@@ -35,8 +35,9 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -143,9 +144,14 @@ class AutonomousTurnOutcome:
 
 
 def normalize_attribute_name(attr: str) -> str:
-    """Normalize arbitrary open-schema attribute strings without a fixed schema vocabulary."""
-    cleaned = re.sub(r"[_\-/]+", " ", attr.strip().lower())
-    cleaned = re.sub(r"[^a-z0-9\s]", "", cleaned)
+    """Keep Unicode letters, numbers and combining marks. Empty names are not keys."""
+    cleaned = unicodedata.normalize("NFC", attr.strip().lower())
+    cleaned = re.sub(r"[_\-/]+", " ", cleaned)
+    cleaned = "".join(
+        c for c in cleaned if c.isalnum() or c.isspace() or unicodedata.category(c).startswith("M")
+    )
+    if not any(c.isalnum() for c in cleaned):
+        return ""
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     # Strip generic trailing filler words that commonly appear in natural speech
     for suffix in (" role", " position", " title", " duties", " duty", " assignment", " location"):
@@ -967,8 +973,8 @@ class OpenSchemaSlotProposer:
         "\"kicked off\"/\"scrapped\"/\"cancelled\" when the sentence states a specific attribute assignment or deletion.\n"
         "- When one value replaces another ('X replaced Y as ...'), emit ONLY ONE object with the NEW value X "
         "(do not emit a second object for the displaced value Y).\n"
-        "- When cancelling, wiping, or retracting an entity or attribute, emit value=null (reusing the active DB "
-        "attribute name(s) if cancelling the whole entity).\n"
+        "- For a single property deletion, use its active attribute name and value=null. "
+        'Only for an explicit whole-entity deletion, use attribute="*" and value=null.\n'
         "- Resolve pronouns like 'it', 'its', 'that project' using prior turns or active DB keys.\n"
         "- Reuse existing attribute names from the active DB keys list when referring to the same attribute.\n"
         "- If the LATEST message contains multiple clauses/facts, emit one object per fact and keep the exact verbatim "
@@ -1017,16 +1023,19 @@ class OpenSchemaSlotProposer:
             raw_ent = item.get("entity")
             ent = "" if raw_ent is None else normalize_entity_name(str(raw_ent))
             raw_attr = item.get("attribute")
-            attr = "" if raw_attr is None else normalize_attribute_name(str(raw_attr))
-            if attr in {"none", "null", "na"}:
-                attr = ""
-            raw_val = item.get("value")
+            if not ent or not isinstance(raw_attr, str) or "value" not in item:
+                continue
+            raw_val = item["value"]
+            # Reserve only a literal wildcard paired with JSON null. A missing
+            # or unparseable attribute must never become a deletion request.
+            if raw_attr.strip() == "*" and raw_val is None:
+                attr = "*"
+            else:
+                attr = normalize_attribute_name(raw_attr)
+                if not attr:
+                    continue
             val = _clean_value(None if raw_val is None else str(raw_val))
             clause = str(item.get("clause") or "").strip() or utterance
-            if not ent:
-                continue
-            if not attr and val is not None:
-                continue
             dedup_key = (ent.lower(), attr.lower(), None if val is None else val.lower())
             if dedup_key in seen:
                 continue
@@ -1184,6 +1193,17 @@ class DirectLLMCRUDMemoryBaseline:
 # ---------------------------------------------------------------------------
 
 
+def _is_entity_retraction(cand: ExtractedSlotCandidate) -> bool:
+    """Conservatively recognize explicit whole-entity commands in entity-only spans."""
+    return re.search(
+        rf"(?:^|\bso\s+)(?:please\s+)?(?:wipe|delete|forget|remove|scrap|cancel)\s+"
+        rf"(?:(?:everything|all records) about |the )?{re.escape(cand.entity_name)}"
+        r"(?:\s+completely)?(?:\s+from (?:our |the )?(?:memory|records))?[.!\s]*$",
+        cand.clause_text.strip(),
+        flags=re.IGNORECASE,
+    ) is not None
+
+
 class AutonomousMemoryAgent:
     """Closed-loop LVM autonomous memory agent taking ONLY raw text turns and raw questions.
 
@@ -1279,6 +1299,8 @@ class AutonomousMemoryAgent:
                 layer_indices=self.tap_layers_extract,
                 strip_template=True,
             )
+            if shared_ml is None:
+                raise ValueError("Span extraction requires multilayer prompt token states")
             # Align lengths safely if template slicing differed by 1 token
             min_len = min(len(tok_slice), int(shared_ml.shape[1]))
             tok_slice = tok_slice[:min_len]
@@ -1318,41 +1340,26 @@ class AutonomousMemoryAgent:
             elif len(candidates) == 1:
                 turn_policy_h = self._encode_policy_state(raw_text)
 
-        # Expand wildcard/implicit retractions (e.g., "Scrap Project Solaris" with value=None)
-        # across all active attributes of that entity in live UQA.
+        # A property name (including "status", "project" or "all") never
+        # authorizes a whole-entity deletion. Each expanded slot still goes
+        # through the normal policy and transactional checks below.
         expanded_candidates: list[ExtractedSlotCandidate] = []
         for cand in candidates:
-            if cand.candidate_value is None and cand.attribute in {
-                "",
-                "all",
-                "everything",
-                "project",
-                "status",
-                "none",
-                "null",
-            }:
-                _, ent_c, _, _ = self.resolver.resolve_candidate(cand, self.store)
-                ent_attrs = [
-                    str(doc.get("attribute", ""))
-                    for did in self.store.active_doc_ids()
-                    if (doc := self.store.db.engine.get_document(self.store.TABLE, int(did))) is not None
-                    and str(doc.get("entity", "")).lower() == ent_c.lower()
-                ]
-                if ent_attrs:
-                    for ea in ent_attrs:
-                        expanded_candidates.append(
-                            ExtractedSlotCandidate(
-                                entity_name=ent_c,
-                                attribute=ea,
-                                candidate_value=None,
-                                clause_text=cand.clause_text,
-                                confidence=cand.confidence,
-                                extractor_kind=cand.extractor_kind,
-                                span_token_range=cand.span_token_range,
-                            )
-                        )
-                    continue
-            expanded_candidates.append(cand)
+            if cand.attribute and cand.attribute != "*":
+                expanded_candidates.append(cand)
+                continue
+            if cand.candidate_value is not None:
+                continue
+            # An entity-only span can be a missed property or a casual mention.
+            if not cand.attribute and (self.span_extractor is None or not _is_entity_retraction(cand)):
+                continue
+            _, ent_c, _, _ = self.resolver.resolve_candidate(cand, self.store)
+            for did in self.store.active_doc_ids():
+                doc = self.store.db.engine.get_document(self.store.TABLE, did)
+                if doc and str(doc.get("entity", "")).lower() == ent_c.lower():
+                    expanded_candidates.append(
+                        replace(cand, entity_name=ent_c, attribute=str(doc["attribute"]))
+                    )
         candidates = expanded_candidates
 
         for cand in candidates:
