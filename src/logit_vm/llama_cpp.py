@@ -22,8 +22,12 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import os
+import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -52,13 +56,89 @@ from logit_vm.hf import (
 DEFAULT_GEMMA4_26B_Q4_FILENAME: str = "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf"
 DEFAULT_GEMMA4_26B_Q8_FILENAME: str = "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"
 
+def _shared_lib_suffix(platform_name: str | None = None) -> str:
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "darwin":
+        return ".dylib"
+    if plat in ("win32", "cygwin"):
+        return ".dll"
+    return ".so"
+
+
 _BRIDGE_SRC = Path(__file__).with_name("_llama_bridge.c")
-_BRIDGE_LIB = Path(__file__).with_name("_llama_bridge.dylib")
+_BRIDGE_LIB = Path(__file__).with_name(f"_llama_bridge{_shared_lib_suffix()}")
 _LOADED_BRIDGE: ctypes.CDLL | None = None
 
 
+def _resolve_bridge_output_path(
+    src_path: Path | None = None,
+    *,
+    cache_dir: Path | None = None,
+    platform_name: str | None = None,
+) -> Path:
+    """Resolve a writable output path for the JIT-compiled llama.cpp bridge library.
+
+    Uses the in-package directory when writable (standard editable/venv installs) and
+    automatically falls back to a content-hashed cache directory (`LVM_BRIDGE_CACHE_DIR`,
+    `XDG_CACHE_HOME/logit_vm`, `~/.cache/logit_vm`, or system temp dir) when installed
+    into a read-only `site-packages` location.
+    """
+    src = _BRIDGE_SRC if src_path is None else src_path
+    suffix = _shared_lib_suffix(platform_name)
+    default_name = f"_llama_bridge{suffix}"
+
+    explicit_cache = cache_dir
+    if explicit_cache is None and os.environ.get("LVM_BRIDGE_CACHE_DIR"):
+        explicit_cache = Path(os.environ["LVM_BRIDGE_CACHE_DIR"])
+
+    if explicit_cache is None and os.access(src.parent, os.W_OK):
+        return src.parent / default_name
+
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12] if src.exists() else "nosrc"
+    hashed_name = f"_llama_bridge_{digest}{suffix}"
+
+    candidates: list[Path] = []
+    if explicit_cache is not None:
+        candidates.append(explicit_cache)
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        if xdg:
+            candidates.append(Path(xdg) / "logit_vm")
+        candidates.append(Path.home() / ".cache" / "logit_vm")
+        candidates.append(Path(tempfile.gettempdir()) / "logit_vm")
+
+    for cand_dir in candidates:
+        try:
+            cand_dir.mkdir(parents=True, exist_ok=True)
+            if os.access(cand_dir, os.W_OK):
+                return cand_dir / hashed_name
+        except OSError:
+            continue
+
+    raise PermissionError(
+        f"No writable directory found to compile {src.name}; set LVM_BRIDGE_CACHE_DIR."
+    )
+
+
+def _find_c_compiler() -> str:
+    env_cc = os.environ.get("CC")
+    if env_cc:
+        resolved = shutil.which(env_cc)
+        if resolved:
+            return resolved
+        if Path(env_cc).is_file():
+            return env_cc
+    for name in ("clang", "cc", "gcc"):
+        resolved = shutil.which(name)
+        if resolved:
+            return resolved
+    raise FileNotFoundError(
+        "Could not locate a C compiler (clang/cc/gcc) to build _llama_bridge.c. Set CC or install clang/gcc."
+    )
+
+
 def _find_llama_prefixes() -> tuple[Path, Path]:
-    """Locate llama.cpp and ggml include/lib roots (Homebrew or LLAMA_CPP_PREFIX)."""
+    """Locate llama.cpp and ggml include/lib roots (LLAMA_CPP_PREFIX, Homebrew, or /usr)."""
     env_prefix = os.environ.get("LLAMA_CPP_PREFIX")
     candidates: list[Path] = []
     if env_prefix:
@@ -69,6 +149,7 @@ def _find_llama_prefixes() -> tuple[Path, Path]:
             Path("/usr/local/opt/llama.cpp"),
             Path("/opt/homebrew"),
             Path("/usr/local"),
+            Path("/usr"),
         ]
     )
     llama_root: Path | None = None
@@ -78,7 +159,7 @@ def _find_llama_prefixes() -> tuple[Path, Path]:
             break
     if llama_root is None:
         raise FileNotFoundError(
-            "Could not locate llama.h / libllama.dylib. Install llama.cpp (e.g., `brew install llama.cpp`) "
+            "Could not locate llama.h / libllama. Install llama.cpp (e.g., `brew install llama.cpp`) "
             "or set LLAMA_CPP_PREFIX."
         )
 
@@ -88,6 +169,7 @@ def _find_llama_prefixes() -> tuple[Path, Path]:
         Path("/opt/homebrew"),
         Path("/usr/local/opt/ggml"),
         Path("/usr/local"),
+        Path("/usr"),
     ]
     ggml_root: Path | None = None
     for cand in ggml_candidates:
@@ -99,19 +181,31 @@ def _find_llama_prefixes() -> tuple[Path, Path]:
     return llama_root, ggml_root
 
 
-def build_llama_bridge(*, force: bool = False) -> Path:
+def build_llama_bridge(*, force: bool = False, cache_dir: Path | None = None) -> Path:
     """Compile `_llama_bridge.c` against the installed `llama.cpp` headers/libraries."""
+    if not _BRIDGE_SRC.exists():
+        raise FileNotFoundError(f"Missing native C bridge source: {_BRIDGE_SRC}")
+
+    src_mtime = _BRIDGE_SRC.stat().st_mtime
     if (
         not force
+        and cache_dir is None
+        and not os.environ.get("LVM_BRIDGE_CACHE_DIR")
         and _BRIDGE_LIB.exists()
-        and _BRIDGE_SRC.exists()
-        and _BRIDGE_LIB.stat().st_mtime >= _BRIDGE_SRC.stat().st_mtime
+        and _BRIDGE_LIB.stat().st_mtime >= src_mtime
     ):
         return _BRIDGE_LIB
 
+    out_path = _resolve_bridge_output_path(_BRIDGE_SRC, cache_dir=cache_dir)
+    if not force and out_path.exists() and out_path.stat().st_mtime >= src_mtime:
+        return out_path
+
+    compiler = _find_c_compiler()
     llama_root, ggml_root = _find_llama_prefixes()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
     cmd = [
-        "clang",
+        compiler,
         "-O2",
         "-std=c11",
         "-Wall",
@@ -129,14 +223,17 @@ def build_llama_bridge(*, force: bool = False) -> Path:
         "-lggml-base",
         str(_BRIDGE_SRC),
         "-o",
-        str(_BRIDGE_LIB),
+        str(tmp_out),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
+        with contextlib.suppress(OSError):
+            tmp_out.unlink()
         raise RuntimeError(
             f"Failed to compile {_BRIDGE_SRC.name} (exit {proc.returncode}):\n{proc.stderr}"
         )
-    return _BRIDGE_LIB
+    os.replace(tmp_out, out_path)
+    return out_path
 
 
 def _get_bridge() -> ctypes.CDLL:

@@ -8,11 +8,20 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
 import torch
 
 from logit_vm import LogitRelation, PrefixTrieACCUM, RelationKind, SimpleTokenizer
 from logit_vm.hf import PrefixTrieLogitsProcessor, default_surface_forms, depth_tap_layers
-from logit_vm.llama_cpp import _BRIDGE_LIB, _BRIDGE_SRC, _get_bridge
+from logit_vm.llama_cpp import (
+    _BRIDGE_LIB,
+    _BRIDGE_SRC,
+    _get_bridge,
+    _resolve_bridge_output_path,
+    _shared_lib_suffix,
+)
 
 
 def test_depth_tap_layers_maps_e2b_and_26b_proportionally() -> None:
@@ -108,3 +117,41 @@ def test_llama_bridge_source_and_symbols() -> None:
             "lvm_llama_state_seq_set_data",
         ):
             assert hasattr(lib, sym), f"Missing C bridge symbol: {sym}"
+
+
+def test_llama_bridge_suffix_and_readonly_site_packages_cache_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify OS-aware shared library suffix and read-only site-packages cache fallback."""
+    assert _shared_lib_suffix("darwin") == ".dylib"
+    assert _shared_lib_suffix("linux") == ".so"
+    assert _shared_lib_suffix("win32") == ".dll"
+
+    pkg_dir = tmp_path / "ro_site_packages" / "logit_vm"
+    pkg_dir.mkdir(parents=True)
+    src = pkg_dir / "_llama_bridge.c"
+    src.write_text("/* stub */\n", encoding="utf-8")
+
+    # Writable package dir -> builds in-place when no cache override is set
+    monkeypatch.delenv("LVM_BRIDGE_CACHE_DIR", raising=False)
+    in_place = _resolve_bridge_output_path(src, platform_name="linux")
+    assert in_place == pkg_dir / "_llama_bridge.so"
+
+    # Simulate read-only site-packages -> falls back to XDG_CACHE_HOME/logit_vm with content hash
+    xdg_dir = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_dir))
+    real_access = __import__("os").access
+    monkeypatch.setattr(
+        "logit_vm.llama_cpp.os.access",
+        lambda path, mode: False if Path(path) == pkg_dir else real_access(path, mode),
+    )
+    fallback = _resolve_bridge_output_path(src, platform_name="linux")
+    assert fallback.parent == xdg_dir / "logit_vm"
+    assert fallback.name.startswith("_llama_bridge_") and fallback.suffix == ".so"
+
+    # Explicit LVM_BRIDGE_CACHE_DIR takes precedence even when package dir is writable
+    custom_cache = tmp_path / "custom_cache"
+    monkeypatch.setenv("LVM_BRIDGE_CACHE_DIR", str(custom_cache))
+    explicit = _resolve_bridge_output_path(src, platform_name="darwin")
+    assert explicit.parent == custom_cache and explicit.suffix == ".dylib"
+
