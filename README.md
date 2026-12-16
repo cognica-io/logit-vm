@@ -4,7 +4,7 @@
 
 > **Paper Status:** The accompanying technical paper is currently undergoing final verification and will be released once finalized.
 
-`logit-vm` is a strictly typed Python implementation of **Logit Virtual Machines (LVMs)** over the embedded multimodal [**UQA Engine**](https://github.com/cognica-io/uqa) (`uqa`) and **PyTorch**, with native runners for **Gemma 4** (HuggingFace Transformers and native `llama.cpp` GGUF / Metal GPU) and OpenAI API evaluation harnesses.
+`logit-vm` is a strictly typed Python implementation of **Logit Virtual Machines (LVMs)** over the embedded multimodal [**UQA Engine**](https://github.com/cognica-io/uqa-engine) (`uqa`) and **PyTorch**, with native runners for **Gemma 4** (HuggingFace Transformers and native `llama.cpp` GGUF / Metal GPU) and OpenAI API evaluation harnesses.
 
 ---
 
