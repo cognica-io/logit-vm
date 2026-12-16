@@ -1,0 +1,91 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "logit-vm"
+version = "0.1.0"
+description = "Logit Virtual Machines: Deterministic Database Execution over Neural Natural Parameters"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Jaepil Jeong", email = "jaepil@cognica.io" },
+]
+keywords = [
+    "logit-virtual-machine",
+    "uqa",
+    "probabilistic-retrieval",
+    "product-of-experts",
+    "neural-database",
+    "max-plus-semiring",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU Affero General Public License v3 (AGPLv3)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "uqa>=0.6.3",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.1",
+]
+hf = [
+    "torch>=2.1",
+    "transformers>=5.5.0",
+    "accelerate>=1.0",
+    "sentencepiece>=0.2",
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+    "mypy>=1.10",
+    "ruff>=0.6",
+    "torch>=2.1",
+    "transformers>=5.5.0",
+    "accelerate>=1.0",
+    "sentencepiece>=0.2",
+    "safetensors>=0.4",
+]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+logit_vm = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests", "examples"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_ignores = true
+ignore_missing_imports = false
+
+[[tool.mypy.overrides]]
+module = ["scipy.*", "uqa", "uqa.*"]
+ignore_missing_imports = true
