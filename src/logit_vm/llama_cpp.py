@@ -49,6 +49,8 @@ from logit_vm.hf import (  # noqa: E402
     StepRecord,
     TriggerFn,
     TypedKVRegister,
+    _matches_stop_string,
+    _prompt_content_indices,
     depth_tap_layers,
     format_kv_register_block,
 )
@@ -702,29 +704,6 @@ class LlamaCppLVMRunner:
         suffix = prompt_text[len(bos) :] if (bos and prompt_text.startswith(bos)) else prompt_text
         return self.tokenizer_adapter.encode(suffix, add_special=False, parse_special=True)
 
-    def _slice_content_span(
-        self,
-        ids: Sequence[int],
-        prompt_or_messages: str | Sequence[Mapping[str, Any]],
-        strip_template: bool,
-    ) -> tuple[int, int]:
-        seq_len = len(ids)
-        if not strip_template or isinstance(prompt_or_messages, str) or not prompt_or_messages:
-            return 0, seq_len
-        user_text = " ".join(
-            str(m.get("content", "")) for m in prompt_or_messages if m.get("role") == "user"
-        ).strip()
-        content_ids = self.tokenizer_adapter.encode(user_text, add_special=False, parse_special=False)
-        if content_ids and len(content_ids) < seq_len:
-            clen = len(content_ids)
-            id_list = list(ids)
-            for start in range(seq_len - clen + 1):
-                if id_list[start : start + clen] == content_ids:
-                    return start, start + clen
-        if seq_len > 6:
-            return 2, seq_len - 3
-        return 0, seq_len
-
     def _extract_layers_raw(
         self,
         token_ids: Sequence[int],
@@ -799,8 +778,10 @@ class LlamaCppLVMRunner:
         )
         ids = self._tokenize_prompt(prompt_text)
         layers, _ = self._extract_layers_raw(ids, [layer_index], want_logits=False)
-        st_i, en_i = self._slice_content_span(ids, prompt_or_messages, strip_template)
-        return layers[0, st_i:en_i].clone()
+        content = _prompt_content_indices(
+            ids, prompt_or_messages, strip_template, self.tokenizer_adapter
+        )
+        return layers[0, content].clone()
 
     @torch.no_grad()
     def extract_multilayer_prompt_token_states(
@@ -820,8 +801,10 @@ class LlamaCppLVMRunner:
         )
         ids = self._tokenize_prompt(prompt_text)
         layers, _ = self._extract_layers_raw(ids, chosen_layers, want_logits=False)
-        st_i, en_i = self._slice_content_span(ids, prompt_or_messages, strip_template)
-        return layers[:, st_i:en_i, :].clone()
+        content = _prompt_content_indices(
+            ids, prompt_or_messages, strip_template, self.tokenizer_adapter
+        )
+        return layers[:, content, :].clone()
 
     @torch.no_grad()
     def extract_prompt_representation(
@@ -1074,14 +1057,10 @@ class LlamaCppLVMRunner:
                 break
 
             generated_ids.append(chosen_id)
-            if stop_strings and (processor is None or phase_after is not EpisodePhase.ACTIVE):
-                decoded_so_far = self.tokenizer_adapter.decode(
-                    generated_ids, skip_special_tokens=True
-                )
-                if any(s in tok_text for s in stop_strings) or (
-                    processor is None and any(s in decoded_so_far for s in stop_strings)
-                ):
-                    break
+            if _matches_stop_string(
+                stop_strings, generated_ids, tok_text, self.tokenizer_adapter, processor
+            ):
+                break
 
             cur_tokens = [chosen_id]
 

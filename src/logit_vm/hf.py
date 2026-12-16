@@ -76,6 +76,56 @@ class TokenizerAdapterProtocol(Protocol):
     ) -> str: ...
 
 
+def _prompt_content_indices(
+    ids: list[int],
+    prompt_or_messages: str | Sequence[Mapping[str, Any]],
+    strip_template: bool,
+    tokenizer: TokenizerAdapterProtocol,
+) -> slice | list[int]:
+    """Locate user turns in order, excluding repeated text in other roles."""
+    if not strip_template or isinstance(prompt_or_messages, str) or not prompt_or_messages:
+        return slice(None)
+
+    # Work back from the generation prompt. Each turn bounds the search for
+    # the preceding one, even when multiple speakers use identical text.
+    end = len(ids)
+    spans: list[range] = []
+    first_user = next(
+        (i for i, m in enumerate(prompt_or_messages) if m.get("role") == "user"),
+        len(prompt_or_messages),
+    )
+    for message in reversed(prompt_or_messages[first_user:]):
+        text = str(message.get("content", "")).strip()
+        # A template space may be merged with the first token. Prefer the
+        # latest match across both forms, not an earlier bare occurrence.
+        match: range | None = None
+        for form in default_surface_forms(text):
+            try:
+                content = tokenizer.encode(form)
+            except KeyError:
+                continue  # Fixed vocabularies may lack one of the two forms.
+            if not content:
+                continue
+            size = len(content)
+            lower = match.start if match is not None else -1
+            for start in range(end - size, lower, -1):
+                if ids[start] == content[0] and ids[start : start + size] == content:
+                    match = range(start, start + size)
+                    break
+        if match is not None:
+            if message.get("role") == "user":
+                spans.append(match)
+            end = match.start
+
+    if not spans:
+        # Preserve the previous fallback for tokenizers that merge template
+        # delimiters with message content.
+        return slice(2, -3) if len(ids) > 6 else slice(None)
+    if len(spans) == 1:
+        return slice(spans[0].start, spans[0].stop)
+    return [index for span in reversed(spans) for index in span]
+
+
 def depth_tap_layers(
     num_layers: int,
     fractions: Sequence[float] = (0.34, 0.57, 0.74, 0.91),
@@ -805,6 +855,11 @@ class WitnessVerifier(nn.Module):
         self.omega_col: float = 1.0
         self.deadzone_eta: float = 0.0
         self._np_cache: dict[str, Any] | None = None
+        self.register_load_state_dict_post_hook(self._clear_loaded_cache)  # type: ignore[no-untyped-call]
+
+    def _clear_loaded_cache(self, _module: nn.Module, _incompatible_keys: Any) -> None:
+        # Also runs on nested loads and assign=True, which can replace parameter storage.
+        self._np_cache = None
 
     def train(self, mode: bool = True) -> WitnessVerifier:
         self._np_cache = None
@@ -837,7 +892,7 @@ class WitnessVerifier(nn.Module):
             "c1_w": lin_c1.weight.detach().cpu().float().numpy(),
             "c1_b": lin_c1.bias.detach().cpu().float().numpy(),
             "c2_w": lin_c2.weight.detach().cpu().float().numpy()[0],
-            "c2_b": float(lin_c2.bias.detach().cpu().float().item()),
+            "c2_b": lin_c2.bias.detach().cpu().float().numpy(),
         }
         self._np_cache = cache
         return cache
@@ -890,7 +945,7 @@ class WitnessVerifier(nn.Module):
         fn = ((feats - fm) / math.sqrt(float(np.mean((feats - fm) ** 2)) + 1e-5)) * c["lc_w"] + c["lc_b"]
         h = c["c1_w"] @ fn + c["c1_b"]
         h_gelu = 0.5 * h * (1.0 + erf(h * 0.7071067811865476))
-        return float(np.dot(c["c2_w"], h_gelu) + c["c2_b"])
+        return float(np.dot(c["c2_w"], h_gelu) + c["c2_b"][0])
 
     def _pair_features(
         self,
@@ -1258,12 +1313,16 @@ class PrefixTrieLogitsProcessor:
         self.enforce_whitespace_boundary = enforce_whitespace_boundary
         self._step = 0
         self._last_triggered = False
+        self._last_edges: dict[int, float] = {}
+        self._entity_end = 0
 
     def reset(self, *, prompt_length: int | None = None) -> None:
         self.episode.reset()
         self._prompt_length = prompt_length
         self._step = 0
         self._last_triggered = False
+        self._last_edges = {}
+        self._entity_end = 0
 
     def _filter_root_whitespace(
         self,
@@ -1307,6 +1366,7 @@ class PrefixTrieLogitsProcessor:
             and bool(self.trigger_fn(self._step, generated_ids, logits, hidden_state))
         )
         sparse = self.episode.sparse_omega_at_step(slot_triggered=slot_triggered)
+        self._last_edges = sparse
         if slot_triggered:
             sparse = self._filter_root_whitespace(sparse, prev_text=prev_text)
         self._last_triggered = slot_triggered
@@ -1337,15 +1397,17 @@ class PrefixTrieLogitsProcessor:
         if tau_eff != 1.0 or eps_eff > 0.0:
             # Answerability-Coupled Mixture-Prior Tempered PoE (Revised Theorem 6.2.3, eq. 6.3):
             #   tau(u) = 1 + u * (tau_llm - 1), eps(u) = u * eps_ood, gamma(u) = 1 / (1 + u * r)
-            #   l_tilde(v) = log((1 - eps(u)) * softmax(l / tau(u))(v) + eps(u) / |V|)
+            #   l_tilde(v) = log((1 - eps(u)) * softmax(l / tau(u))(v) + eps(u) / |V_allowed|)
             # Recovers exact base distribution continuously as u -> 0+.
+            # Earlier HF processors may have excluded tokens with -inf.
+            excluded = torch.isneginf(logits)
             log_p = F.log_softmax(logits.float() / tau_eff, dim=-1)
             if eps_eff > 0.0:
-                log_main = log_p + math.log(1.0 - eps_eff)
-                log_floor = torch.full_like(log_main, math.log(eps_eff / float(vocab_n)))
-                fused = torch.logaddexp(log_main, log_floor)
-            else:
-                fused = log_p
+                allowed_count = (~excluded).sum(dtype=torch.float32).clamp_min(1.0)
+                log_floor = math.log(eps_eff) - allowed_count.log()
+                log_p = torch.logaddexp(log_p + math.log1p(-eps_eff), log_floor)
+            # Restore the mask even when log_softmax had no valid choices.
+            fused = log_p.masked_fill(excluded, -torch.inf)
         else:
             fused = logits.clone()
 
@@ -1363,6 +1425,10 @@ class PrefixTrieLogitsProcessor:
     def observe_emitted(self, token_id: int) -> EpisodePhase:
         phase = self.episode.observe_token(token_id, slot_triggered=self._last_triggered)
         self._step += 1
+        # Both a terminal edge and an off-trie token can enter CONSUMED.
+        # Only the former still belongs to the entity.
+        if token_id in self._last_edges:
+            self._entity_end = self._step
         return phase
 
     def __call__(self, input_ids: Tensor, scores: Tensor) -> Tensor:
@@ -1378,10 +1444,33 @@ class PrefixTrieLogitsProcessor:
             self.observe_emitted(prev_tok)
 
         gen_ids = [int(x) for x in input_ids[0, self._prompt_length :].tolist()]
-        fused_1d, _, _ = self.apply_step(scores[0], generated_ids=gen_ids, hidden_state=None)
+        prev_text = None
+        if (
+            self.enforce_whitespace_boundary
+            and self._tok is not None
+            and self.episode.phase is EpisodePhase.ARMED
+        ):
+            prev_text = self._tok.decode(gen_ids or input_ids[0].tolist(), skip_special_tokens=False)
+        fused_1d, _, _ = self.apply_step(scores[0], generated_ids=gen_ids, prev_text=prev_text)
         out = scores.clone()
         out[0] = fused_1d
         return out
+
+
+def _matches_stop_string(
+    stop_strings: Sequence[str],
+    generated_ids: list[int],
+    token_text: str,
+    tokenizer: TokenizerAdapterProtocol,
+    processor: PrefixTrieLogitsProcessor | None,
+) -> bool:
+    """Match across tokens without stopping on punctuation inside an entity."""
+    start = processor._entity_end if processor is not None else 0
+    if not stop_strings or start == len(generated_ids):
+        return False
+    # Decode together for tokenizers where individual pieces do not concatenate.
+    suffix = tokenizer.decode(generated_ids[start:], skip_special_tokens=True)
+    return any(s in token_text or s in suffix for s in stop_strings)
 
 
 # ---------------------------------------------------------------------------
@@ -1425,10 +1514,13 @@ class HFLVMRunner:
         if token is not None:
             load_kwargs["token"] = token
 
+        # Transformers releases differ in their annotations for the auto factories.
+        load_tokenizer: Callable[..., Any] = AutoTokenizer.from_pretrained
         try:
-            proc_or_tok: Any = AutoTokenizer.from_pretrained(model_id, **load_kwargs)
+            proc_or_tok = load_tokenizer(model_id, **load_kwargs)
         except Exception:
-            proc_or_tok = AutoProcessor.from_pretrained(model_id, **load_kwargs)  # type: ignore[no-untyped-call]
+            load_processor: Callable[..., Any] = AutoProcessor.from_pretrained
+            proc_or_tok = load_processor(model_id, **load_kwargs)
 
         model_kwargs: dict[str, Any] = dict(load_kwargs)
         # transformers 5.x accepts `dtype=`; fall back cleanly if needed
@@ -1549,22 +1641,10 @@ class HFLVMRunner:
         ids, h_all, _ = self.extract_hidden_states(
             prompt_or_messages, layer_index=layer_index, enable_thinking=enable_thinking
         )
-        if strip_template and not isinstance(prompt_or_messages, str) and prompt_or_messages:
-            user_text = " ".join(
-                str(m.get("content", ""))
-                for m in prompt_or_messages
-                if m.get("role") == "user"
-            ).strip()
-            content_ids = self.tokenizer_adapter.encode(user_text)
-            if content_ids and len(content_ids) < int(ids.shape[0]):
-                id_list = ids.tolist()
-                clen = len(content_ids)
-                for start in range(len(id_list) - clen + 1):
-                    if id_list[start : start + clen] == content_ids:
-                        return h_all[start : start + clen]
-            if h_all.shape[0] > 6:
-                return h_all[2:-3]
-        return h_all
+        content = _prompt_content_indices(
+            ids.tolist(), prompt_or_messages, strip_template, self.tokenizer_adapter
+        )
+        return h_all[content]
 
     @torch.no_grad()
     def extract_multilayer_prompt_token_states(
@@ -1586,28 +1666,10 @@ class HFLVMRunner:
             output_hidden_states=True,
             return_dict=True,
         )
-        ids = input_ids[0].cpu()
-        seq_len = int(ids.shape[0])
-        st_i, en_i = 0, seq_len
-        if strip_template and not isinstance(prompt_or_messages, str) and prompt_or_messages:
-            user_text = " ".join(
-                str(m.get("content", ""))
-                for m in prompt_or_messages
-                if m.get("role") == "user"
-            ).strip()
-            content_ids = self.tokenizer_adapter.encode(user_text)
-            matched = False
-            if content_ids and len(content_ids) < seq_len:
-                id_list = ids.tolist()
-                clen = len(content_ids)
-                for start in range(len(id_list) - clen + 1):
-                    if id_list[start : start + clen] == content_ids:
-                        st_i, en_i = start, start + clen
-                        matched = True
-                        break
-            if not matched and seq_len > 6:
-                st_i, en_i = 2, seq_len - 3
-        layers = [out.hidden_states[idx][0, st_i:en_i].float().cpu() for idx in layer_indices]
+        content = _prompt_content_indices(
+            input_ids[0].tolist(), prompt_or_messages, strip_template, self.tokenizer_adapter
+        )
+        layers = [out.hidden_states[idx][0, content].float().cpu() for idx in layer_indices]
         return torch.stack(layers, dim=0)
 
     @torch.no_grad()
@@ -1868,16 +1930,10 @@ class HFLVMRunner:
                 break
 
             generated_ids.append(chosen_id)
-            # Never prematurely abort on stop_strings (e.g. "." in "Dr. Minjun Seo") while trie is ACTIVE!
-            if stop_strings and (processor is None or phase_after is not EpisodePhase.ACTIVE):
-                decoded_so_far = self.tokenizer_adapter.decode(
-                    generated_ids, skip_special_tokens=True
-                )
-                # Only trigger stop_strings on tokens emitted outside the active entity span
-                if any(s in tok_text for s in stop_strings) or (
-                    processor is None and any(s in decoded_so_far for s in stop_strings)
-                ):
-                    break
+            if _matches_stop_string(
+                stop_strings, generated_ids, tok_text, self.tokenizer_adapter, processor
+            ):
+                break
 
             cur_input = torch.tensor([[chosen_id]], dtype=input_ids.dtype, device=self.device)
 
