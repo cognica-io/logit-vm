@@ -79,6 +79,11 @@ from logit_vm.llama_cpp import LlamaCppLVMRunner
 from logit_vm.semiring import DiagBundle, LogitRelation, SemiringMode
 from logit_vm.vm import LogitVM
 
+if __package__:
+    from . import multihop_cache
+else:
+    import multihop_cache
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_PATH = REPO_ROOT / ".benchmarks" / "data" / "hotpot_dev_distractor_v1.json"
 DEFAULT_OUT_PATH = REPO_ROOT / ".benchmarks" / "hotpotqa_suite_p1_results.json"
@@ -786,6 +791,7 @@ def run_part_p1_a2_generation(
     cached_retrieval: dict[str, dict[str, Any]],
     *,
     ckpt_records_path: Path | None = None,
+    generation_sig: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run live Gemma 4 end-to-end HotpotQA EM/F1 comparing 4 systems + KV-cache TTFT."""
     print("\n" + "=" * 78)
@@ -795,14 +801,15 @@ def run_part_p1_a2_generation(
     systems = ("closed_book", "bm25_cold_rag", "lvm_2hop_kv", "oracle_gold2_kv")
     metrics: dict[str, dict[str, list[float]]] = {s: defaultdict(list) for s in systems}
     per_question_records: list[dict[str, Any]] = []
-    done_by_qid: dict[str, dict[str, Any]] = {}
-    if ckpt_records_path is not None and ckpt_records_path.exists():
-        for line in ckpt_records_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                done_by_qid[str(rec["qid"])] = rec
-        if done_by_qid:
-            print(f"  [P1-A2] Loaded {len(done_by_qid)} checkpointed question records from {ckpt_records_path}")
+    if generation_sig is None:
+        generation_sig = multihop_cache.signature(
+            multihop_cache.implementation(__file__),
+            multihop_cache.reader_signature(runner),
+            questions, titles, bodies, cached_retrieval,
+        )
+    done_by_qid = multihop_cache.read_records(ckpt_records_path, generation_sig)
+    if done_by_qid:
+        print(f"  [P1-A2] Loaded {len(done_by_qid)} checkpointed question records from {ckpt_records_path}")
 
     kv_cache = KVRegisterCache()
     newly_computed = 0
@@ -864,6 +871,7 @@ def run_part_p1_a2_generation(
             kv_cache._entries.clear()
 
         row = {
+            "generation_signature": generation_sig,
             "qid": qid,
             "type": qtype,
             "question": q,
@@ -984,8 +992,9 @@ def _encode_dual_layer_vec(
     tap_layers: tuple[int, int],
     cache: dict[str, torch.Tensor],
 ) -> torch.Tensor:
-    if text in cache:
-        return cache[text]
+    key = multihop_cache.embedding_key(runner, tap_layers, text)
+    if key in cache:
+        return cache[key]
     h_ml = runner.extract_multilayer_prompt_token_states(
         [{"role": "user", "content": text}],
         layer_indices=tap_layers,
@@ -994,7 +1003,7 @@ def _encode_dual_layer_vec(
     h0 = F.normalize(h_ml[0].mean(dim=0).float(), dim=-1, eps=1e-6)
     h1 = F.normalize(h_ml[1].mean(dim=0).float(), dim=-1, eps=1e-6)
     vec = torch.cat([h0, h1], dim=-1).cpu()
-    cache[text] = vec
+    cache[key] = vec
     return vec
 
 
@@ -1031,11 +1040,8 @@ def _build_2hop_diag_and_witness(
     wit_texts: list[str] = []
     wit_title_list: list[str] = []
     for did in top4[:2]:
-        doc_key = f"DOC::{did}::{titles[did - 1]}"
-        if doc_key not in embed_cache:
-            snippet = f"{titles[did - 1]}. {_truncate_para(bodies[did - 1], max_chars=480)}"
-            embed_cache[doc_key] = _encode_dual_layer_vec(runner, snippet, tap_layers, embed_cache)
-        wit_vecs.append(embed_cache[doc_key])
+        snippet = f"{titles[did - 1]}. {_truncate_para(bodies[did - 1], max_chars=480)}"
+        wit_vecs.append(_encode_dual_layer_vec(runner, snippet, tap_layers, embed_cache))
         wit_texts.append(f"{titles[did - 1]}. {bodies[did - 1]}")
         wit_title_list.append(titles[did - 1])
 
@@ -1691,13 +1697,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ckpt-records", type=Path, default=None, help="Optional JSONL checkpoint for P1-A2 question resume")
     p.add_argument("--only-parts", type=str, default="all", help="Comma-separated parts to run (all, p1_a2, p1_b, p1_c)")
     p.add_argument("--skip-gen", action="store_true", help="Run only P1-A1 UQA retrieval without loading LLM")
-    p.add_argument("--out", type=Path, default=Path(os.environ.get("LVM_OUT_PATH", str(DEFAULT_OUT_PATH))))
+    p.add_argument(
+        "--out", type=Path, default=os.environ.get("LVM_OUT_PATH"),
+        help="Output JSON (defaults to a separate path for each reader)",
+    )
     return p.parse_args()
 
 
 def main() -> None:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     args = parse_args()
+    if args.skip_gen and args.out is None:
+        args.out = DEFAULT_OUT_PATH
     t0 = time.perf_counter()
 
     raw_data = ensure_hotpotqa_data(args.data_path, allow_download=args.download)
@@ -1763,6 +1774,9 @@ def main() -> None:
             else None
         )
         cache_sig = {
+            "implementation": multihop_cache.implementation(__file__),
+            "pool": multihop_cache.signature(*pool_qs),
+            "index": multihop_cache.signature(titles, bodies, sorted(edges)),
             "n_pooled": len(pool_qs),
             "n_ret": len(ret_qs),
             "n_docs": len(titles),
@@ -1792,6 +1806,7 @@ def main() -> None:
                     encoding="utf-8",
                 )
         payload["p1_a1_retrieval"] = p1_a1
+        payload["retrieval_signature"] = cache_sig
 
         if not args.skip_gen:
             gguf_path = os.environ.get("LVM_GGUF_PATH")
@@ -1811,6 +1826,18 @@ def main() -> None:
             print(f"Loaded model={model_id} (hidden={runner.hidden_size}, layers={runner.num_layers})")
 
             try:
+                reader_sig = multihop_cache.reader_signature(
+                    runner, gguf_path or model_id, "gguf" if gguf_path else "hf"
+                )
+                runner._multihop_reader_signature = reader_sig
+                if args.out is None:
+                    args.out = DEFAULT_OUT_PATH.with_suffix(f".{reader_sig[:12]}.json")
+                generation_sig = multihop_cache.signature(
+                    reader_sig, cache_sig, len(gen_qs), cached_ret
+                )
+                payload["reader_signature"] = reader_sig
+                payload["generation_signature"] = generation_sig
+                payload["run_signature"] = multihop_cache.signature(generation_sig, payload["config"])
                 parts = (
                     {"p1_a2", "p1_b", "p1_c"}
                     if args.only_parts.strip().lower() == "all"
@@ -1819,9 +1846,10 @@ def main() -> None:
                 # Preserve previously saved sections in `args.out` when re-running a single part
                 if args.out.exists() and parts != {"p1_a2", "p1_b", "p1_c"}:
                     prev_payload = json.loads(args.out.read_text(encoding="utf-8"))
-                    for prev_k in ("p1_a2_generation", "p1_b_unanswerable", "p1_c_commit_edits"):
-                        if prev_k in prev_payload:
-                            payload[prev_k] = prev_payload[prev_k]
+                    if prev_payload.get("run_signature") == payload["run_signature"]:
+                        for prev_k in ("p1_a2_generation", "p1_b_unanswerable", "p1_c_commit_edits"):
+                            if prev_k in prev_payload and not any(prev_k.startswith(p + "_") for p in parts):
+                                payload[prev_k] = prev_payload[prev_k]
 
                 ckpt_rec_p = args.ckpt_records or (
                     Path(os.environ["LVM_HOTPOT_CKPT_RECORDS"])
@@ -1839,16 +1867,18 @@ def main() -> None:
                         bodies,
                         cached_ret,
                         ckpt_records_path=ckpt_rec_p,
+                        generation_sig=generation_sig,
                     )
                     payload["p1_a2_generation"] = p1_a2
                     args.out.parent.mkdir(parents=True, exist_ok=True)
                     args.out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-                elif ckpt_rec_p.exists():
-                    p1a2_records = [
-                        json.loads(ln)
-                        for ln in ckpt_rec_p.read_text(encoding="utf-8").splitlines()
-                        if ln.strip()
-                    ]
+                elif "p1_c" in parts:
+                    p1a2_records = multihop_cache.commit_records(
+                        ckpt_rec_p,
+                        generation_sig,
+                        [str(q["_id"]) for q in gen_qs if str(q["_id"]) in cached_ret],
+                        "p1_a2",
+                    )
 
                 if "p1_b" in parts:
                     # P1-B: Hard-Distractor Unanswerable HotpotQA (R_q* = 0)

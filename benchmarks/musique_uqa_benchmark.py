@@ -86,6 +86,11 @@ from logit_vm.llama_cpp import LlamaCppLVMRunner
 from logit_vm.semiring import DiagBundle, LogitRelation, SemiringMode
 from logit_vm.vm import LogitVM
 
+if __package__:
+    from . import multihop_cache
+else:
+    import multihop_cache
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_PATH = REPO_ROOT / ".benchmarks" / "data" / "musique_full_v1.0_dev.jsonl"
 DEFAULT_OUT_PATH = REPO_ROOT / ".benchmarks" / "musique_suite_p2_results.json"
@@ -1044,6 +1049,7 @@ def run_part_p2_a2_generation(
     cached_ret: dict[str, dict[str, Any]],
     *,
     ckpt_records_path: Path | None = None,
+    generation_sig: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     print("\n" + "=" * 78)
     print(f"[P2-A2] Live Gemma 4 Multi-Hop MuSiQue-Ans QA ({len(ans_rows)}q, Official 20-Doc Scope, 0% Oracle)")
@@ -1054,14 +1060,15 @@ def run_part_p2_a2_generation(
     coi_ret_stats: dict[str, list[float]] = defaultdict(list)
     per_question_records: list[dict[str, Any]] = []
 
-    done_by_qid: dict[str, dict[str, Any]] = {}
-    if ckpt_records_path is not None and ckpt_records_path.exists():
-        for line in ckpt_records_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                done_by_qid[str(rec["qid"])] = rec
-        if done_by_qid:
-            print(f"  [P2-A2] Loaded {len(done_by_qid)} checkpointed question records from {ckpt_records_path}")
+    if generation_sig is None:
+        generation_sig = multihop_cache.signature(
+            multihop_cache.implementation(__file__),
+            multihop_cache.reader_signature(runner),
+            ans_rows, titles, bodies, cached_ret,
+        )
+    done_by_qid = multihop_cache.read_records(ckpt_records_path, generation_sig)
+    if done_by_qid:
+        print(f"  [P2-A2] Loaded {len(done_by_qid)} checkpointed question records from {ckpt_records_path}")
 
     kv_cache = KVRegisterCache()
 
@@ -1165,6 +1172,7 @@ def run_part_p2_a2_generation(
             coi_ret_stats[f"{bucket}_hops"].append(float(len(coi_queries)))
 
         row = {
+            "generation_signature": generation_sig,
             "qid": qid,
             "hop_bucket": hb,
             "question": q,
@@ -1314,8 +1322,9 @@ def _encode_dual_layer_vec(
     tap_layers: tuple[int, int],
     cache: dict[str, torch.Tensor],
 ) -> torch.Tensor:
-    if text in cache:
-        return cache[text]
+    key = multihop_cache.embedding_key(runner, tap_layers, text)
+    if key in cache:
+        return cache[key]
     h_ml = runner.extract_multilayer_prompt_token_states(
         [{"role": "user", "content": text}],
         layer_indices=tap_layers,
@@ -1324,7 +1333,7 @@ def _encode_dual_layer_vec(
     h0 = F.normalize(h_ml[0].mean(dim=0).float(), dim=-1, eps=1e-6)
     h1 = F.normalize(h_ml[1].mean(dim=0).float(), dim=-1, eps=1e-6)
     vec = torch.cat([h0, h1], dim=-1).cpu()
-    cache[text] = vec
+    cache[key] = vec
     return vec
 
 
@@ -1362,11 +1371,8 @@ def _build_musique_witness_bundle(
     wit_texts: list[str] = []
     wit_titles: list[str] = []
     for did in top6[:3]:
-        doc_key = f"DOC::{did}"
-        if doc_key not in embed_cache:
-            snippet = f"{titles[did - 1]}. {_truncate_para(bodies[did - 1], max_chars=480)}"
-            embed_cache[doc_key] = _encode_dual_layer_vec(runner, snippet, tap_layers, embed_cache)
-        wit_vecs.append(embed_cache[doc_key])
+        snippet = f"{titles[did - 1]}. {_truncate_para(bodies[did - 1], max_chars=480)}"
+        wit_vecs.append(_encode_dual_layer_vec(runner, snippet, tap_layers, embed_cache))
         wit_texts.append(f"{titles[did - 1]}. {bodies[did - 1]}")
         wit_titles.append(titles[did - 1])
 
@@ -2066,13 +2072,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gguf-path", type=str, default=None, help="Optional GGUF model path (overrides HF E2B)")
     p.add_argument("--only-parts", type=str, default="all", help="Comma-separated parts (all, p2_a2, p2_b, p2_c)")
     p.add_argument("--skip-gen", action="store_true", help="Run only P2-A1 UQA retrieval without loading LLM")
-    p.add_argument("--out", type=Path, default=Path(os.environ.get("LVM_OUT_PATH", str(DEFAULT_OUT_PATH))))
+    p.add_argument(
+        "--out", type=Path, default=os.environ.get("LVM_OUT_PATH"),
+        help="Output JSON (defaults to a separate path for each reader)",
+    )
     return p.parse_args()
 
 
 def main() -> None:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     args = parse_args()
+    if args.skip_gen and args.out is None:
+        args.out = DEFAULT_OUT_PATH
     t0 = time.perf_counter()
 
     all_pairs = ensure_musique_pairs(args.data_path, allow_download=args.download)
@@ -2137,6 +2148,9 @@ def main() -> None:
             else None
         )
         cache_sig = {
+            "implementation": multihop_cache.implementation(__file__),
+            "pool": multihop_cache.signature(*pool_pairs),
+            "index": multihop_cache.signature(titles, bodies, sorted(edges)),
             "n_pooled": len(pool_pairs),
             "n_ret": len(ret_ans_rows),
             "n_docs": len(titles),
@@ -2170,6 +2184,7 @@ def main() -> None:
                     encoding="utf-8",
                 )
         payload["p2_a1_retrieval"] = p2_a1
+        payload["retrieval_signature"] = cache_sig
 
         if not args.skip_gen:
             gguf_path = args.gguf_path or os.environ.get("LVM_GGUF_PATH")
@@ -2189,6 +2204,18 @@ def main() -> None:
             print(f"Loaded model={model_id} (hidden={runner.hidden_size}, layers={runner.num_layers})")
 
             try:
+                reader_sig = multihop_cache.reader_signature(
+                    runner, gguf_path or model_id, "gguf" if gguf_path else "hf"
+                )
+                runner._multihop_reader_signature = reader_sig
+                if args.out is None:
+                    args.out = DEFAULT_OUT_PATH.with_suffix(f".{reader_sig[:12]}.json")
+                generation_sig = multihop_cache.signature(
+                    reader_sig, cache_sig, len(gen_ans_rows), cached_ret
+                )
+                payload["reader_signature"] = reader_sig
+                payload["generation_signature"] = generation_sig
+                payload["run_signature"] = multihop_cache.signature(generation_sig, payload["config"])
                 parts = (
                     {"p2_a2", "p2_b", "p2_c"}
                     if args.only_parts.strip().lower() == "all"
@@ -2196,9 +2223,10 @@ def main() -> None:
                 )
                 if args.out.exists() and parts != {"p2_a2", "p2_b", "p2_c"}:
                     prev_payload = json.loads(args.out.read_text(encoding="utf-8"))
-                    for prev_k in ("p2_a2_generation", "p2_b_answerability", "p2_c_commit_edits"):
-                        if prev_k in prev_payload:
-                            payload[prev_k] = prev_payload[prev_k]
+                    if prev_payload.get("run_signature") == payload["run_signature"]:
+                        for prev_k in ("p2_a2_generation", "p2_b_answerability", "p2_c_commit_edits"):
+                            if prev_k in prev_payload and not any(prev_k.startswith(p + "_") for p in parts):
+                                payload[prev_k] = prev_payload[prev_k]
 
                 ckpt_rec_p = args.ckpt_records or (
                     Path(os.environ["LVM_MUSIQUE_CKPT_RECORDS"])
@@ -2216,18 +2244,20 @@ def main() -> None:
                         bodies,
                         cached_ret,
                         ckpt_records_path=ckpt_rec_p,
+                        generation_sig=generation_sig,
                     )
                     payload["p2_a2_generation"] = p2_a2
                     args.out.parent.mkdir(parents=True, exist_ok=True)
                     args.out.write_text(
                         json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
                     )
-                elif ckpt_rec_p.exists():
-                    p2a2_records = [
-                        json.loads(ln)
-                        for ln in ckpt_rec_p.read_text(encoding="utf-8").splitlines()
-                        if ln.strip()
-                    ]
+                elif "p2_c" in parts:
+                    p2a2_records = multihop_cache.commit_records(
+                        ckpt_rec_p,
+                        generation_sig,
+                        [str(q["id"]) for q in gen_ans_rows if str(q["id"]) in cached_ret],
+                        "p2_a2",
+                    )
 
                 if "p2_b" in parts:
                     emb_cache_env = os.environ.get("LVM_MUSIQUE_EMBED_CACHE")
