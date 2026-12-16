@@ -32,11 +32,12 @@ def log_softmax_masked(
     if not valid_ids:
         return {}
     vals = [float(raw_scores.get(fid, 0.0)) for fid in valid_ids]
-    max_v = max(vals)
-    if not math.isfinite(max_v):
+    if not all(math.isfinite(v) for v in vals):
         raise ValueError("All valid fragment logits must be finite")
-    log_z = max_v + math.log(sum(math.exp(v - max_v) for v in vals))
-    return {fid: min(0.0, v - log_z) for fid, v in zip(valid_ids, vals, strict=True)}
+    max_v = max(vals)
+    shifted = [v - max_v for v in vals]
+    log_z = math.log(sum(math.exp(v) for v in shifted))
+    return {fid: v - log_z for fid, v in zip(valid_ids, shifted, strict=True)}
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,32 @@ class CompiledCandidate:
     final_vm_state: VMState | None = None
 
 
+def _finish_candidate(
+    instructions: tuple[Instruction, ...],
+    score: float,
+    fragment_ids: tuple[str, ...],
+    vm: LogitVM | None,
+    state: VMState | None,
+) -> CompiledCandidate:
+    """Complete the program and the matching speculative state, including implicit HALT."""
+    if not instructions or instructions[-1].opcode is not OpCode.HALT:
+        halt = Instruction.halt()
+        instructions = (*instructions, halt)
+        if vm is not None and state is not None:
+            # Instruction-free grammar transitions can share state with pending siblings.
+            state = vm.step(state.fork(), halt)
+    return CompiledCandidate(Program(instructions), score, fragment_ids, state)
+
+
+def _noop_candidate(vm: LogitVM | None, state: VMState | None) -> CompiledCandidate:
+    program = Program.noop_halt()
+    if vm is not None and state is not None:
+        state = state.fork()
+        for inst in program.instructions:
+            vm.step(state, inst)
+    return CompiledCandidate(program, NEG_INF, ("NOOP", "HALT"), state)
+
+
 @dataclass
 class CompilationStats:
     """Execution and pruning telemetry for compiler search (Prop. 13.8.1, Thm 13.9.1)."""
@@ -181,7 +208,11 @@ class AStarCompiler:
         vm: LogitVM | None = None,
         initial_vm_state: VMState | None = None,
     ) -> tuple[list[CompiledCandidate], CompilationStats]:
-        """Return exact deterministic global top-k well-typed programs and search telemetry."""
+        """Return the top-k completed programs and search telemetry.
+
+        If the expansion budget prunes prefixes, only the candidates already reached
+        compete for the result. Otherwise the top-k is exact within max_length.
+        """
         if k <= 0:
             raise ValueError(f"k must be positive, got {k}")
 
@@ -207,7 +238,7 @@ class AStarCompiler:
         beta_k: float = NEG_INF
         expansions = 0
 
-        while pq and expansions < self.max_expansions:
+        while pq:
             item = heapq.heappop(pq)
             u = -item.neg_upper_bound
 
@@ -217,16 +248,8 @@ class AStarCompiler:
                 break
 
             if self.grammar.is_accepting(item.state):
-                insts = item.instructions
-                if not insts or insts[-1].opcode is not OpCode.HALT:
-                    insts = (*insts, Instruction.halt())
                 completed.append(
-                    CompiledCandidate(
-                        program=Program(insts),
-                        score=u,
-                        fragment_ids=item.tie_key,
-                        final_vm_state=item.vm_state,
-                    )
+                    _finish_candidate(item.instructions, u, item.tie_key, vm, item.vm_state)
                 )
                 if len(completed) == k:
                     beta_k = completed[-1].score
@@ -234,7 +257,8 @@ class AStarCompiler:
                     break
                 continue
 
-            if item.depth >= self.max_length:
+            # Completed children of the final expansion still count as solutions.
+            if item.depth >= self.max_length or expansions >= self.max_expansions:
                 stats.nodes_pruned += 1
                 continue
 
@@ -286,14 +310,7 @@ class AStarCompiler:
         if not completed:
             # Theorem 5.5.1: guaranteed fallback to distinguished well-typed NOOP HALT
             stats.fell_back_to_noop = True
-            completed.append(
-                CompiledCandidate(
-                    program=Program.noop_halt(),
-                    score=NEG_INF,
-                    fragment_ids=("NOOP", "HALT"),
-                    final_vm_state=start_vm,
-                )
-            )
+            completed.append(_noop_candidate(vm, start_vm))
         return completed, stats
 
     def compile(
@@ -303,7 +320,7 @@ class AStarCompiler:
         vm: LogitVM | None = None,
         initial_vm_state: VMState | None = None,
     ) -> tuple[CompiledCandidate, CompilationStats]:
-        """Compile the unique deterministic global-best well-typed program."""
+        """Compile the highest-scoring completion within the search budget."""
         cands, stats = self.compile_top_k(scorer, k=1, vm=vm, initial_vm_state=initial_vm_state)
         return cands[0], stats
 
@@ -378,24 +395,6 @@ class GreedyCompiler:
 
         if not self.grammar.is_accepting(state):
             stats.fell_back_to_noop = True
-            return (
-                CompiledCandidate(
-                    program=Program.noop_halt(),
-                    score=NEG_INF,
-                    fragment_ids=("NOOP", "HALT"),
-                    final_vm_state=start_vm,
-                ),
-                stats,
-            )
+            return _noop_candidate(vm, start_vm), stats
 
-        if not insts or insts[-1].opcode is not OpCode.HALT:
-            insts.append(Instruction.halt())
-        return (
-            CompiledCandidate(
-                program=Program(tuple(insts)),
-                score=total_score,
-                fragment_ids=tuple(history),
-                final_vm_state=vm_state,
-            ),
-            stats,
-        )
+        return _finish_candidate(tuple(insts), total_score, tuple(history), vm, vm_state), stats

@@ -400,6 +400,9 @@ class ImplicitCountCalibrationFn(torch.autograd.Function):
         omega_col: float = 1.0,
         v_floor_eps: float = 0.05,
     ) -> Tensor:
+        if r_q.numel() != 1:
+            raise ValueError("r_q must contain a single count")
+        ctx.r_shape = r_q.shape
         r_val = float(r_q.detach().item())
         s_np = scores.detach().cpu().numpy().astype(np.float64)
         n_unm = max(0, int(n_unmatched))
@@ -437,8 +440,10 @@ class ImplicitCountCalibrationFn(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: Any, grad_c_q: Tensor
+        ctx: Any, *grad_outputs: Any
     ) -> tuple[Tensor, None, None, None, None, None]:
+        # The solver returns a scalar even for a batch-of-one count head.
+        grad_c_q: Tensor = grad_outputs[0].reshape(ctx.r_shape)
         if ctx.infeasible:
             return torch.zeros_like(grad_c_q), None, None, None, None, None
         v_floor = ctx.v_floor_eps * (ctx.r_val / max(ctx.omega_col, 1e-9))
@@ -457,10 +462,8 @@ def solve_count_calibration_implicit(
     v_floor_eps: float = 0.05,
 ) -> Tensor:
     """Typed wrapper around `ImplicitCountCalibrationFn.apply` returning differentiable `c_q`."""
-    out: Tensor = ImplicitCountCalibrationFn.apply(
-        r_q, scores, float(alpha_q), int(n_unmatched), float(omega_col), float(v_floor_eps)
-    )
-    return out
+    apply: Callable[[Tensor, Tensor, float, int, float, float], Tensor] = ImplicitCountCalibrationFn.apply
+    return apply(r_q, scores, float(alpha_q), int(n_unmatched), float(omega_col), float(v_floor_eps))
 
 
 def implicit_count_posteriors(
@@ -486,5 +489,11 @@ def implicit_count_posteriors(
         omega_col=omega_col,
         v_floor_eps=v_floor_eps,
     )
+    # Finite sentinel intercepts have zero derivative but can be overwhelmed
+    # by extreme scores. Apply the exact limiting probabilities at each bound.
+    count = r_q.detach().reshape(())
+    capacity = float(omega_col) * (scores.numel() + max(0, int(n_unmatched)))
     probs = float(omega_col) * torch.sigmoid(float(alpha_q) * scores.to(dtype=c_q.dtype) - c_q)
+    probs = torch.where(count >= capacity, float(omega_col), probs)
+    probs = torch.where(torch.isfinite(count) & (count > 0), probs, 0.0)
     return probs, c_q

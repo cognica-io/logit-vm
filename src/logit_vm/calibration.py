@@ -26,6 +26,7 @@ from logit_vm.semiring import (
     LVMTypeError,
     RelationKind,
     combine_evaluator_kinds,
+    score_rank_key,
 )
 
 X = TypeVar("X")
@@ -730,7 +731,11 @@ def fit_exponential_tilt_llr(
     n_matched = int(matched_vals.size)
     n_unmatched = max(0, corpus_size - n_matched)
 
-    pos_vals = matched_vals[matched_vals > 0.0]
+    # Measure dispersion in relative units so the degeneracy threshold and
+    # variance calculation are independent of the units of the input scores.
+    scale = float(np.max(np.abs(matched_vals), initial=0.0)) or 1.0
+    scaled = matched_vals / scale
+    pos_vals = scaled[scaled > 0.0]
     if pos_vals.size >= 4:
         # Upper-half dispersion is strictly scale-equivariant (Prop. 3.11) while remaining robust
         # to bimodal low-scoring single-term noise clusters in large inverted indexes (e.g. N=10,000).
@@ -742,16 +747,17 @@ def fit_exponential_tilt_llr(
     # Scale-equivariant full-corpus dispersion (including n_unmatched zeros) prevents
     # degenerate alpha_q / e_null explosion when all matched docs share near-identical scores
     # (strictly preserving Proposition 3.11 scale equivariance under s' = a * s).
-    full_vals = (
-        np.concatenate([matched_vals, np.zeros(n_unmatched, dtype=np.float64)])
-        if n_unmatched > 0
-        else matched_vals
-    )
-    std_all = float(np.std(full_vals)) if full_vals.size > 1 else 0.0
+    # Combine the matched population with a point mass at zero without
+    # materializing a corpus-sized array for a sparse query.
+    std_all = 0.0
+    if n_matched:
+        fraction = n_matched / (n_matched + n_unmatched)
+        var_all = fraction * (float(np.var(scaled)) + (1.0 - fraction) * float(np.mean(scaled)) ** 2)
+        std_all = math.sqrt(var_all)
     sigma_q = max(std_pos, std_all)
     if sigma_q <= 1e-9:
         sigma_q = float(np.mean(pos_vals)) if pos_vals.size > 0 else 1.0
-    alpha_q = kappa / sigma_q
+    alpha_q = (kappa / sigma_q) / scale
 
     c_q, v_q, max_post = solve_count_constrained_newton(
         matched_vals,
@@ -826,6 +832,9 @@ def score_relation_llr(
     is_unique_key: bool = False,
 ) -> tuple[LogitRelation[X], ExponentialTiltCalibration]:
     """Score a candidate relation with count-constrained LLRs + DiagBundle (§4.2).
+
+    `raw_scores` contains every match in the chosen population, including hits
+    outside `rel`. Only the candidate support is emitted after fitting.
 
     Enforces revised §4.2 boundary contracts explicitly:
     - Empty scope (`corpus_size <= 0`) or non-positive count (`expected_relevant <= 0`):
@@ -935,14 +944,15 @@ def score_relation_llr(
     if float(expected_relevant) >= float(omega_col) * float(corpus_size):
         return _suppressed_boundary("infeasible_count")
 
-    cal, llrs = fit_exponential_tilt_llr(
-        support_scores,
+    cal, population_llrs = fit_exponential_tilt_llr(
+        raw_scores,
         corpus_size=corpus_size,
         expected_relevant=expected_relevant,
         kappa=kappa,
         omega_col=omega_col,
         epoch=epoch,
     )
+    llrs = {k: population_llrs[k] for k in support_scores}
     if ceiling is not None:
         llrs = {k: min(v, float(ceiling)) for k, v in llrs.items()}
 
@@ -955,9 +965,10 @@ def score_relation_llr(
 
     # Compute zero-extra-scan structural diagnostics phi_diag with count-aware cliff margin
     # (for R_q^+ = 1: s_(1) - s_(2); for R_q^+ = k > 1: s_(1) - s_(k+1) separating the relevant block)
-    ranked = sorted(support_scores.items(), key=lambda kv: (-kv[1], repr(kv[0])))
+    ranked = sorted(support_scores.items(), key=score_rank_key)
     top_id = ranked[0][0] if ranked else None
-    sigma_eff = max(kappa / max(cal.alpha_q, 1e-6), 1e-6)
+    max_p_cond = cal.cond_posterior(ranked[0][1]) if ranked else 0.0
+    sigma_eff = kappa / cal.alpha_q
     k_cliff = max(1, int(math.ceil(expected_relevant)))
     if len(ranked) > k_cliff:
         margin_12 = float((ranked[0][1] - ranked[k_cliff][1]) / sigma_eff)
@@ -972,7 +983,7 @@ def score_relation_llr(
         tail_ratio=margin_12,
         xmodal_agree=0.5,
         margin_12=margin_12,
-        max_p_cond=cal.max_posterior,
+        max_p_cond=max_p_cond,
         exact_key_hit=float(exact_key_hit),
         top_witness_id=top_id,
         expected_count_prior=float(expected_relevant),
@@ -984,7 +995,7 @@ def score_relation_llr(
         evaluator=rel.evaluator,
         e_null=e_null,
         correlation_tag=correlation_tag or rel.correlation_tag,
-        reliability=cal.max_posterior,
+        reliability=max_p_cond,
         diag=diag,
     )
     return ev_rel, cal
@@ -1031,7 +1042,7 @@ def score_vector_tail_llr(
     max_s = float(np.max(vals))
     reliability = 0.0 if (max_s - s0 <= 1e-9) else 1.0
 
-    ranked = sorted(matched.items(), key=lambda kv: (-kv[1], repr(kv[0])))
+    ranked = sorted(matched.items(), key=score_rank_key)
     top_id = ranked[0][0]
     margin_12 = (
         float((ranked[0][1] - ranked[1][1]) / m_q)
@@ -1119,16 +1130,15 @@ def pool_evidence(
     if diags:
         exp_count = max(d.expected_count_prior for d in diags)
         k_cliff = max(1, int(math.ceil(exp_count)))
-        top_ids = [r.top_k(1)[0][0] for r in relations if len(r) > 0]
-        if len(top_ids) >= 2:
+        pooled_top_id = min(out.items(), key=score_rank_key)[0] if out else None
+        if sum(bool(r) for r in relations) >= 2:
             # Count-aware cross-modal agreement: rank <= k_cliff counts as full agreement (1.0)
-            pooled_top = max(out.items(), key=lambda kv: (kv[1], repr(kv[0])))[0] if out else None
             agree_scores: list[float] = []
             check_k = max(10, k_cliff + 4)
             for r in relations:
                 ranked_r = [k for k, _ in r.top_k(check_k)]
-                if pooled_top in ranked_r:
-                    rank_pos = ranked_r.index(pooled_top) + 1
+                if pooled_top_id in ranked_r:
+                    rank_pos = ranked_r.index(pooled_top_id) + 1
                     agree_scores.append(1.0 if rank_pos <= k_cliff else float(k_cliff) / float(rank_pos))
                 else:
                     agree_scores.append(0.0)
@@ -1150,7 +1160,6 @@ def pool_evidence(
         idf_cov = min(d.idf_cov for d in text_diags) if text_diags else min(d.idf_cov for d in diags)
         vec_abs_z = max(d.vec_abs_z for d in vec_diags) if vec_diags else max(d.vec_abs_z for d in diags)
         tail_ratio = max(d.tail_ratio for d in vec_diags) if vec_diags else max(d.tail_ratio for d in diags)
-        pooled_top_id = max(out.items(), key=lambda kv: (kv[1], repr(kv[0])))[0] if out else None
         merged_diag = DiagBundle(
             idf_cov=idf_cov,
             vec_abs_z=vec_abs_z,

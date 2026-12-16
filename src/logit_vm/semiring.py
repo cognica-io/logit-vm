@@ -137,6 +137,12 @@ class DiagBundle:
         )
 
 
+def score_rank_key(item: tuple[X, float]) -> tuple[float, str]:
+    """Order candidates and their witnesses by score descending, then repr(key) ascending."""
+    key, score = item
+    return -score, repr(key)
+
+
 @dataclass(frozen=True)
 class LogitRelation(Generic[X]):
     """Sparse typed logit-valued relation R: X -> K_log (§2.3–2.4).
@@ -237,7 +243,7 @@ class LogitRelation(Generic[X]):
 
     def top_k(self, k: int) -> list[tuple[X, float]]:
         """Deterministic top-k tuples sorted by weight descending, then repr(key) ascending."""
-        return sorted(self.weights.items(), key=lambda kv: (-kv[1], repr(kv[0])))[:k]
+        return sorted(self.weights.items(), key=score_rank_key)[:k]
 
 
 # ---------------------------------------------------------------------------
@@ -281,6 +287,16 @@ def relation_union(
     )
 
 
+def _masked_diag(rel: LogitRelation[X], retained: Mapping[X, float] | set[X]) -> DiagBundle | None:
+    """Drop witness features when a mask removes the document they describe."""
+    diag = rel.diag
+    if diag is None or len(retained) == len(rel) or diag.top_witness_id in retained:
+        return diag
+    # Scores alone cannot recover lexical coverage or exact-key status.
+    # A missing bundle would implicitly verify every nonempty relation.
+    return DiagBundle(idf_cov=0.0, max_p_cond=0.0, expected_count_prior=diag.expected_count_prior)
+
+
 def relation_intersect(
     left: LogitRelation[X],
     right: LogitRelation[X],
@@ -311,7 +327,7 @@ def relation_intersect(
             e_null=left.e_null,
             correlation_tag=left.correlation_tag,
             reliability=left.reliability,
-            diag=left.diag,
+            diag=_masked_diag(left, common),
         )
     if left.kind is RelationKind.BOOL and right.kind is RelationKind.EVIDENCE:
         return LogitRelation(
@@ -321,7 +337,7 @@ def relation_intersect(
             e_null=right.e_null,
             correlation_tag=right.correlation_tag,
             reliability=right.reliability,
-            diag=right.diag,
+            diag=_masked_diag(right, common),
         )
     # EVIDENCE cap EVIDENCE: independent event/log-potential conjunction
     return LogitRelation(
@@ -330,7 +346,7 @@ def relation_intersect(
         evaluator=ev_kind,
         e_null=left.e_null + right.e_null,
         reliability=min(left.reliability, right.reliability),
-        diag=left.diag or right.diag,
+        diag=_masked_diag(left, common) or _masked_diag(right, common),
     )
 
 
@@ -359,7 +375,7 @@ def relation_difference(
         e_null=left.e_null,
         correlation_tag=left.correlation_tag,
         reliability=left.reliability,
-        diag=left.diag,
+        diag=_masked_diag(left, out),
     )
 
 
@@ -376,7 +392,7 @@ def relation_filter(
         e_null=rel.e_null,
         correlation_tag=rel.correlation_tag,
         reliability=rel.reliability,
-        diag=rel.diag,
+        diag=_masked_diag(rel, out),
     )
 
 

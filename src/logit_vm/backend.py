@@ -8,11 +8,14 @@
 
 from __future__ import annotations
 
+import json
+import math
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any, Protocol
 
+import numpy as np
 import uqa
 
 from logit_vm.calibration import (
@@ -34,7 +37,11 @@ from logit_vm.semiring import (
     SemiringMode,
     relation_project,
     relation_traverse,
+    score_rank_key,
+    semiring_sum,
 )
+
+_CATALOG = "__logit_vm_catalog_v1"
 
 
 def _as_int(val: Any) -> int:
@@ -115,6 +122,7 @@ class DatabaseBackend(Protocol):
         *,
         hops: int = 1,
         mode: SemiringMode = SemiringMode.MAX_PLUS,
+        weight_field: str | None = None,
     ) -> LogitRelation[Any]: ...
 
     def apply_commit(self, deltas: Sequence[WriteDelta]) -> int: ...
@@ -155,6 +163,74 @@ class UQABackend:
         # Explicit ACID transaction nesting depth (0 = autocommit, >0 = active BEGIN/SAVEPOINT)
         self._tx_depth: int = 0
         self._savepoint_seq: int = 0
+        self._persistent = path is not None
+        self._has_catalog = False
+        if self._persistent:
+            self._load_catalog()
+
+    def _load_catalog(self) -> None:
+        """Restore declarations UQA doesn't expose through information_schema."""
+        tables = {
+            t.removeprefix("public.") for t in self._engine.table_names() if t.startswith("public.")
+        }
+        if _CATALOG in tables:
+            row = self.execute_sql(
+                f"SELECT payload, epoch FROM {_CATALOG} WHERE entry = 'schema'"
+            )[0]
+            schema = json.loads(row["payload"])
+            self._stats.epoch = int(row["epoch"])
+            self._doc_tables = {t: frozenset(fs) for t, fs in schema["documents"].items()}
+            self._sql_tables = set(schema["sql"])
+            self._vector_evaluators = {
+                (t, f): EvaluatorKind(kind) for t, f, kind in schema["vectors"]
+            }
+            self._graphs = {g: set(labels) for g, labels in schema["graphs"].items()}
+            self._stats.relation_mean_fanouts.update(schema.get("fanouts", {}))
+        elif tables or self._engine.list_graphs():
+            # Legacy stores have no declared FTS field list. Keep witness lookup
+            # and projection available without guessing fields from the first row.
+            columns = self.execute_sql(
+                "SELECT table_name FROM information_schema.columns WHERE table_schema = 'public'"
+            )
+            self._sql_tables = tables.intersection(r["table_name"] for r in columns)
+            self._doc_tables = {t: frozenset() for t in tables - self._sql_tables}
+            self._graphs = {g: set() for g in self._engine.list_graphs()}
+        for table in self._doc_tables:
+            self._stats.table_doc_counts[table] = self._engine.document_count(table)
+        self._has_catalog = _CATALOG in tables
+
+    def _save_schema(self) -> None:
+        if not self._persistent:
+            return
+        if not self._has_catalog:
+            self._engine.sql(
+                f"CREATE TABLE {_CATALOG} (entry TEXT PRIMARY KEY, payload TEXT, epoch BIGINT)"
+            )
+        schema = {
+            "documents": {t: sorted(fs) for t, fs in self._doc_tables.items()},
+            "sql": sorted(self._sql_tables),
+            "vectors": [(t, f, ev.value) for (t, f), ev in self._vector_evaluators.items()],
+            "graphs": {g: sorted(labels) for g, labels in self._graphs.items()},
+            "fanouts": self._stats.relation_mean_fanouts,
+        }
+        self._engine.sql(
+            f"INSERT INTO {_CATALOG} (entry, payload, epoch) VALUES ('schema', $1, $2) "
+            "ON CONFLICT (entry) DO UPDATE SET payload = EXCLUDED.payload, epoch = EXCLUDED.epoch",
+            [json.dumps(schema), self.epoch],
+        )
+        self._has_catalog = True
+
+    def _persist_next_epoch(self) -> None:
+        if self._persistent and self._has_catalog:
+            self._engine.sql(
+                f"UPDATE {_CATALOG} SET epoch = $1 WHERE entry = 'schema'", [self.epoch + 1]
+            )
+
+    def _prepare_legacy_write(self) -> None:
+        # Leave a legacy database unchanged on a read-only open. Create the
+        # catalog before the first durable write, outside any overlay rollback.
+        if self._persistent and not self._has_catalog and not self._tx_depth:
+            self._save_schema()
 
     def __enter__(self) -> UQABackend:
         return self
@@ -174,6 +250,11 @@ class UQABackend:
     def stats(self) -> EpochStats:
         return self._stats
 
+    @property
+    def in_speculative_overlay(self) -> bool:
+        """Never share VM cache entries while the engine exposes an uncommitted view."""
+        return self._tx_depth > 0
+
     def close(self) -> None:
         if not self._closed:
             self._engine.close()
@@ -188,7 +269,7 @@ class UQABackend:
         graph_map = {g: frozenset(labels) for g, labels in self._graphs.items()}
         return TypeContext(
             tables=tables,
-            text_fields=dict(self._doc_tables),
+            text_fields={t: fields for t, fields in self._doc_tables.items() if fields},
             vector_fields=vec_map,
             graphs=graph_map,
             allow_writes=allow_writes,
@@ -210,6 +291,7 @@ class UQABackend:
             for fld, dims in vector_fields.items():
                 self._engine.create_vector_field(name, fld, dims)
                 self._vector_evaluators[(name, fld)] = EvaluatorKind.EXACT
+        self._save_schema()
 
     def add_document(
         self,
@@ -220,12 +302,27 @@ class UQABackend:
         vectors: Mapping[str, Sequence[float]] | None = None,
         advance_epoch: bool = False,
     ) -> None:
-        if vectors:
-            self._engine.add_document_with_vectors(table, doc_id, document, vectors)
-            for vfld, vec in vectors.items():
-                self._witness_vectors[(table, vfld, int(doc_id))] = tuple(float(x) for x in vec)
-        else:
-            self._engine.add_document(table, doc_id, document)
+        self._prepare_legacy_write()
+        embeddings = {f: tuple(map(float, v)) for f, v in (vectors or {}).items()}
+        # The vector index supports kNN but not retrieval of a document's raw
+        # embedding. Store the witness alongside the index in the same transaction.
+        persist = self._persistent and self._has_catalog
+        atomic = persist and (embeddings or advance_epoch)
+        with self._engine_transaction() if atomic else nullcontext():
+            if embeddings:
+                self._engine.add_document_with_vectors(table, doc_id, document, embeddings)
+                if persist:
+                    self._engine.sql(
+                        f"INSERT INTO {_CATALOG} (entry, payload) VALUES ($1, $2) "
+                        "ON CONFLICT (entry) DO UPDATE SET payload = EXCLUDED.payload",
+                        [json.dumps([table, int(doc_id)]), json.dumps(embeddings)],
+                    )
+            else:
+                self._engine.add_document(table, doc_id, document)
+            if advance_epoch:
+                self._persist_next_epoch()
+        for vfld, vec in embeddings.items():
+            self._witness_vectors[(table, vfld, int(doc_id))] = vec
         for fts_f in self._doc_tables.get(table, ()):
             if fts_f in document:
                 df_map = self._term_df.setdefault((table, fts_f), {})
@@ -244,8 +341,16 @@ class UQABackend:
         return None
 
     def get_witness_vector(self, table: str, field: str, doc_id: int) -> tuple[float, ...] | None:
-        """Materialize pre-indexed witness embedding u_{d*} in O(1) without LLM re-encoding."""
-        return self._witness_vectors.get((table, field, int(doc_id)))
+        """Materialize a pre-indexed witness embedding without LLM re-encoding."""
+        key = (table, field, int(doc_id))
+        if key not in self._witness_vectors and self._persistent and self._has_catalog:
+            rows = self.execute_sql(
+                f"SELECT payload FROM {_CATALOG} WHERE entry = $1", [json.dumps([table, int(doc_id)])]
+            )
+            if rows:
+                for name, vec in json.loads(rows[0]["payload"]).items():
+                    self._witness_vectors[(table, name, int(doc_id))] = tuple(vec)
+        return self._witness_vectors.get(key)
 
     def _resolve_term_dfs(self, table: str, field: str, query: str, doc_count: int) -> dict[str, int]:
         """Return exact inverted-index df(t) per query term (0-scan when tracked, else posting count)."""
@@ -268,6 +373,7 @@ class UQABackend:
         self._sql_tables.add(name)
         for fld in vector_fields:
             self._vector_evaluators[(name, fld)] = EvaluatorKind.EXACT
+        self._save_schema()
 
     def create_hnsw_index(
         self,
@@ -287,6 +393,7 @@ class UQABackend:
         )
         # Register physical evaluator as EPS_APPROX (enforcing Typing Constraint 4.3.1!)
         self._vector_evaluators[(table, field)] = EvaluatorKind.EPS_APPROX
+        self._save_schema()
 
     def execute_sql(
         self, query: str, params: Sequence[Any] | None = None
@@ -296,6 +403,7 @@ class UQABackend:
     def create_graph(self, name: str, *, edge_labels: Sequence[str] = ()) -> None:
         self._engine.create_graph(name)
         self._graphs[name] = set(edge_labels)
+        self._save_schema()
 
     def run_cypher(
         self, graph: str, query: str, params: Mapping[str, Any] | None = None
@@ -304,6 +412,7 @@ class UQABackend:
 
     def register_edge_label(self, graph: str, edge_label: str) -> None:
         self._graphs.setdefault(graph, set()).add(edge_label)
+        self._save_schema()
 
     # --- LVM VM Execution Primitives ---
 
@@ -320,6 +429,8 @@ class UQABackend:
     def register_relation_fanout(self, relation_key: str, mean_fanout: float) -> None:
         """Record an epoch-maintained 1:N mean fanout d_bar_rel(T_tau) for CATALOG_FANOUT."""
         self._stats.relation_mean_fanouts[relation_key] = max(1e-4, float(mean_fanout))
+        if not self.in_speculative_overlay:
+            self._save_schema()
 
     def compute_group_fanout(
         self,
@@ -331,16 +442,17 @@ class UQABackend:
     ) -> float:
         """Compute and register exact mean group cardinality d_bar_rel(T_tau) from live UQA docs."""
         counts: dict[Any, int] = {}
-        ids = (
-            list(doc_ids)
-            if doc_ids is not None
-            else list(range(1, self._engine.document_count(table) + 1))
-        )
-        for did in ids:
-            doc = self._engine.get_document(table, int(did))
-            if doc is not None and group_field in doc and doc[group_field] is not None:
-                val = doc[group_field]
-                counts[val] = counts.get(val, 0) + 1
+        if doc_ids is None:
+            rows = self.execute_sql(
+                f"SELECT {group_field} AS grp, COUNT(*) AS n FROM {table} GROUP BY {group_field}"
+            )
+            counts = {r["grp"]: int(r["n"]) for r in rows if r["grp"] is not None}
+        else:
+            for did in doc_ids:
+                doc = self._engine.get_document(table, int(did))
+                if doc is not None and group_field in doc and doc[group_field] is not None:
+                    val = doc[group_field]
+                    counts[val] = counts.get(val, 0) + 1
         mean_f = float(sum(counts.values()) / len(counts)) if counts else 1.0
         self.register_relation_fanout(relation_key, mean_f)
         return mean_f
@@ -406,7 +518,7 @@ class UQABackend:
         support_hits = [(did, raw_scores[did]) for did in rel.weights if did in raw_scores]
         idf_cov = 0.0
         if support_hits and full_count > 0:
-            top_did = max(support_hits, key=lambda kv: (kv[1], -kv[0]))[0]
+            top_did = min(support_hits, key=score_rank_key)[0]
             witness_doc = self._engine.get_document(table, int(top_did))
             if witness_doc is not None and field in witness_doc:
                 term_dfs = self._resolve_term_dfs(table, field, query, full_count)
@@ -441,25 +553,48 @@ class UQABackend:
     ) -> LogitRelation[int]:
         """Vector candidate seek returning Rel_bool(DocID) tagged EXACT or EPS_APPROX (§9.1)."""
         ev_kind = self._vector_evaluators.get((table, field), EvaluatorKind.EXACT)
+        if k <= 0:
+            raise ValueError("k must be positive")
         pool_k = (
             effective_filter_pool_k(k, estimated_selectivity)
             if (filter_sql is not None and estimated_selectivity is not None)
             else k
         )
 
-        if table in self._sql_tables:
-            where = f"knn_match({field}, $1, {pool_k})"
-            if filter_sql:
-                where = f"{where} AND ({filter_sql})"
-            sql = f"SELECT id, _score FROM {table} WHERE {where} ORDER BY _score DESC, id ASC LIMIT {k}"
-            rows = self._engine.sql(sql, [uqa.vector(list(query_vector))]).rows
-            scores = {_as_int(r["id"]): _as_float(r["_score"]) for r in rows}
+        if table in self._sql_tables or filter_sql:
+            id_field = "id" if table in self._sql_tables else "_doc_id"
+            def filtered_scores(limit: int) -> dict[int, float]:
+                where = f"knn_match({field}, $1, {limit})"
+                if filter_sql:
+                    where = f"{where} AND ({filter_sql})"
+                sql = (
+                    f"SELECT {id_field} AS did, _score FROM {table} WHERE {where} "
+                    f"ORDER BY _score DESC, {id_field} ASC LIMIT {k}"
+                )
+                rows = self._engine.sql(sql, [uqa.vector(list(query_vector))]).rows
+                return {_as_int(r["did"]): _as_float(r["_score"]) for r in rows}
+
+            scores = filtered_scores(pool_k)
+            # UQA applies the predicate after choosing a global kNN pool. For
+            # an exact evaluator a poor estimate must not drop eligible rows.
+            if filter_sql and len(scores) < k and ev_kind is EvaluatorKind.EXACT:
+                total = (
+                    int(self.execute_sql(f"SELECT COUNT(*) AS n FROM {table}")[0]["n"])
+                    if table in self._sql_tables else self._engine.document_count(table)
+                )
+                if total > pool_k:
+                    scores = filtered_scores(total)
         else:
             hits = self._engine.knn_search(table, field, list(query_vector), top_k=pool_k)
             scores = {int(r["doc_id"]): float(r["score"]) for r in hits[:k]}
 
         qvec_key = tuple(float(x) for x in query_vector)
-        self._last_vector_scores[(table, field)] = (qvec_key, scores)
+        if table in self._sql_tables:
+            # Always use the same cosine arithmetic for initial and later SQL
+            # scoring. Mixing index and NumPy rounding can reverse near ties.
+            self._last_vector_scores.pop((table, field), None)
+        else:
+            self._last_vector_scores[(table, field)] = (qvec_key, scores)
         return LogitRelation.boolean_embedding(scores.keys(), evaluator=ev_kind)
 
     def score_vector(
@@ -482,13 +617,24 @@ class UQABackend:
         if cached is None or not (rel.support() <= cached.keys()):
             # Re-score via vector lookup if candidate relation wasn't just produced by seek_vector
             if table in self._sql_tables:
-                k_req = max(len(rel), 100)
-                rows = self._engine.sql(
-                    f"SELECT id, _score FROM {table} WHERE knn_match({field}, $1, {k_req}) "
-                    "ORDER BY _score DESC, id ASC",
-                    [uqa.vector(list(query_vector))],
-                ).rows
-                cached = {_as_int(r["id"]): _as_float(r["_score"]) for r in rows}
+                # A global kNN prefix need not contain any of the filtered IDs.
+                # Fetch only the requested vectors, even for approximate indexes.
+                ids = list(rel.weights)
+                q = np.asarray(qvec_key, dtype=np.float64)
+                q_norm = float(np.linalg.norm(q))
+                cached = {}
+                for start in range(0, len(ids), 256):
+                    batch = ids[start : start + 256]
+                    params = ", ".join(f"${i + 1}" for i in range(len(batch)))
+                    rows = self.execute_sql(
+                        f"SELECT id, {field} AS vec FROM {table} WHERE id IN ({params})", batch
+                    )
+                    for row in rows:
+                        if row["vec"] is None:
+                            continue
+                        v = np.asarray(row["vec"], dtype=np.float64)
+                        norm = q_norm * float(np.linalg.norm(v))
+                        cached[_as_int(row["id"])] = float(q @ v) / norm if norm else 0.0
             else:
                 k_req = max(self._engine.document_count(table), len(rel), 10)
                 hits = self._engine.knn_search(table, field, list(query_vector), top_k=k_req)
@@ -538,21 +684,37 @@ class UQABackend:
         *,
         hops: int = 1,
         mode: SemiringMode = SemiringMode.MAX_PLUS,
+        weight_field: str | None = None,
     ) -> LogitRelation[Any]:
-        """Traverse directed property-graph edges via UQA Cypher under Max-Plus (§4.7)."""
-        res = self._engine.run_cypher(
-            graph,
-            f"MATCH (a)-[:{edge_label}]->(b) RETURN a.name AS src, b.name AS dst",
-        )
-        edges: dict[tuple[Any, Any], float] = {
-            (row["src"], row["dst"]): 0.0 for row in res.rows
-        }
+        """Traverse directed edges, optionally using a signed logit from each edge."""
+        if hops == 0:
+            return frontier
+        if weight_field is None:
+            rows = self.run_cypher(
+                graph, f"MATCH (a)-[:{edge_label}]->(b) RETURN a.name AS src, b.name AS dst"
+            )
+            edges = {(row["src"], row["dst"]): 0.0 for row in rows}
+        else:
+            rows = self.run_cypher(
+                graph,
+                f"MATCH (a)-[r:{edge_label}]->(b) "
+                "RETURN a.name AS src, b.name AS dst, properties(r) AS props",
+            )
+            parallel: dict[tuple[Any, Any], list[float]] = {}
+            for row in rows:
+                weight = row["props"].get(weight_field)
+                if type(weight) not in (int, float) or not math.isfinite(weight):
+                    raise LVMExecutionError(
+                        f"SCORE_GRAPH requires finite numeric {graph}.{edge_label}.{weight_field}"
+                    )
+                parallel.setdefault((row["src"], row["dst"]), []).append(float(weight))
+            edges = {pair: semiring_sum(ws, mode) for pair, ws in parallel.items()}
         return relation_traverse(
             frontier,
             edges,
             hops=hops,
             mode=mode,
-            edges_kind=RelationKind.BOOL,
+            edges_kind=RelationKind.BOOL if weight_field is None else RelationKind.EVIDENCE,
             edges_evaluator=EvaluatorKind.EXACT,
         )
 
@@ -673,6 +835,7 @@ class UQABackend:
         """
         if not deltas:
             return self._stats.epoch
+        self._prepare_legacy_write()
 
         affected: list[str] = []
         mutated_doc_tables: set[str] = set()
@@ -712,8 +875,8 @@ class UQABackend:
                                 if (tbl, did) not in deleted_doc_keys and (tbl, did) not in updated_doc_keys:
                                     vecs = {
                                         vfld: list(vec)
-                                        for (t, vfld, d), vec in self._witness_vectors.items()
-                                        if t == tbl and d == did
+                                        for t, vfld in self._vector_evaluators
+                                        if t == tbl and (vec := self.get_witness_vector(t, vfld, did)) is not None
                                     }
                                     if vecs:
                                         existing_vecs = vecs
@@ -757,6 +920,15 @@ class UQABackend:
                             )
                     else:
                         raise LVMExecutionError(f"COMMIT failed: unknown table {tbl!r}")
+                if self._persistent and self._has_catalog:
+                    vector_tables = {t for t, _ in self._vector_evaluators}
+                    for table, doc_id in deleted_doc_keys | updated_doc_keys:
+                        if table not in vector_tables:
+                            continue
+                        self._engine.sql(
+                            f"DELETE FROM {_CATALOG} WHERE entry = $1", [json.dumps([table, doc_id])]
+                        )
+                    self._persist_next_epoch()
         except LVMExecutionError:
             raise
         except Exception as exc:
@@ -783,6 +955,7 @@ class UQABackend:
         non_empty = [tuple(b) for b in batches if b]
         if not non_empty:
             return self._stats.epoch
+        self._prepare_legacy_write()
         live_stats = self._stats
         saved_caches = self._snapshot_caches()
         scratch_stats = live_stats.copy()

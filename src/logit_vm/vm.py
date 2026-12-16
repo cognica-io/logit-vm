@@ -11,7 +11,8 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from copy import copy, deepcopy
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from logit_vm.accum import (
@@ -35,6 +36,7 @@ from logit_vm.semiring import (
     LogitRelation,
     LVMExecutionError,
     LVMTypeError,
+    RelationKind,
     SemiringMode,
     relation_difference,
     relation_filter,
@@ -79,7 +81,8 @@ class VMState:
             registers=dict(self.registers),
             write_buffer=list(self.write_buffer),
             omega=dict(self.omega),
-            episode=self.episode,
+            # The trie topology is read-only. Its cursor and phase belong to this branch.
+            episode=copy(self.episode),
             epoch=self.epoch,
             halted=self.halted,
             trace=list(self.trace),
@@ -97,12 +100,23 @@ class CachedEpisode:
     omega: Mapping[Any, float]
     episode_trie: PrefixTrieACCUM[Any] | None = None
 
+    @classmethod
+    def from_state(cls, state: VMState) -> CachedEpisode:
+        """Snapshot a decode at the root, independently of the evaluator's cursor."""
+        trie = copy(state.episode)
+        if trie is not None:
+            trie.reset()
+        return cls(epoch=state.epoch, omega=dict(state.omega), episode_trie=trie)
+
+    def for_decode(self) -> CachedEpisode:
+        """Give each decoder its own position, leaving the cached template untouched."""
+        return replace(self, omega=dict(self.omega), episode_trie=copy(self.episode_trie))
+
     def is_valid(self, current_epoch: int) -> bool:
-        """Validity predicate nu_e: invalidates automatically when COMMIT advances epoch tau."""
-        if self.epoch != current_epoch:
-            return False
-        return not (
-            self.episode_trie is not None and self.episode_trie.phase is EpisodePhase.CONSUMED
+        """Both the result and the underlying evidence must be from the current epoch."""
+        trie = self.episode_trie
+        return self.epoch == current_epoch and (
+            trie is None or (trie.epoch == current_epoch and trie.phase is not EpisodePhase.CONSUMED)
         )
 
 
@@ -119,16 +133,13 @@ class EpisodeCache:
         if not entry.is_valid(current_epoch):
             del self._entries[key]
             return None
-        return entry
+        return entry.for_decode()
 
     def put(self, key: str, state: VMState) -> CachedEpisode:
-        entry = CachedEpisode(
-            epoch=state.epoch,
-            omega=dict(state.omega),
-            episode_trie=state.episode,
-        )
-        self._entries[key] = entry
-        return entry
+        entry = CachedEpisode.from_state(state)
+        if not state.speculative and entry.is_valid(state.epoch):
+            self._entries[key] = entry
+        return entry.for_decode()
 
     def invalidate_all(self) -> None:
         self._entries.clear()
@@ -165,6 +176,7 @@ class LogitVM:
             str, Callable[[LogitRelation[Any], Any, VMState], AnswerabilityVerdict]
         ] = dict(verifiers or {})
         self.cache = EpisodeCache()
+        self._overlay_depth = 0
 
     def initial_state(
         self,
@@ -187,7 +199,11 @@ class LogitVM:
         """Run backend reads within `state`'s isolated speculative overlay when staged commits exist."""
         if state.speculative and state.staged_commits:
             with self.backend.speculative_overlay(state.staged_commits):
-                yield
+                self._overlay_depth += 1
+                try:
+                    yield
+                finally:
+                    self._overlay_depth -= 1
         else:
             yield
 
@@ -323,6 +339,32 @@ class LogitVM:
                     state.registers[inst.dst] = self.backend.project_field(
                         rel, str(table), str(fld), mode=mode
                     )
+
+        elif op is OpCode.SCORE_GRAPH:
+            inst.validate_graph_score()
+            assert inst.dst is not None
+            scored = self._require_relation(state, inst.srcs[0])
+            graph = inst.params.get("graph")
+            weight_field = inst.params.get("weight_field")
+            hops = inst.params.get("hops", 1)
+            # Unweighted reachability receives one gain, independent of path length.
+            # A weighted path starts at zero on a Boolean frontier and adds edge logits.
+            if scored.kind is RelationKind.BOOL and (weight_field is None or hops == 0):
+                scored = calibrate_bool(scored, inst.params.get("gamma", 1.0))
+            if graph is not None and hops:
+                with self.execution_scope(state):
+                    scored = self.backend.traverse_graph(
+                        scored,
+                        graph=graph,
+                        edge_label=inst.params["edge_label"],
+                        hops=hops,
+                        mode=inst.params.get("mode", SemiringMode.MAX_PLUS),
+                        **({"weight_field": weight_field} if weight_field is not None else {}),
+                    )
+            ceiling = inst.params.get("ceiling")
+            if ceiling is not None:
+                scored = replace(scored, weights={k: min(w, ceiling) for k, w in scored.weights.items()})
+            state.registers[inst.dst] = scored
 
         elif op is OpCode.TRAVERSE:
             if not inst.dst:
@@ -501,7 +543,8 @@ class LogitVM:
             delta = inst.params["delta"]
             if not isinstance(delta, WriteDelta):
                 raise LVMTypeError(f"WRITE expects WriteDelta, got {type(delta).__name__}")
-            state.write_buffer.append(delta)
+            # The caller may reuse the payload, including nested fields, before replay.
+            state.write_buffer.append(replace(delta, payload=deepcopy(dict(delta.payload))))
 
         elif op is OpCode.COMMIT:
             if state.speculative:
@@ -559,7 +602,14 @@ class LogitVM:
         *,
         verify_types: bool = True,
     ) -> tuple[CachedEpisode, bool]:
-        """Evaluate `program` using epoch-aware EpisodeCache; returns (episode, cache_hit)."""
+        """Evaluate a read-only program, returning (episode, cache_hit)."""
+        if any(inst.opcode in (OpCode.WRITE, OpCode.COMMIT) for inst in program.instructions):
+            raise LVMTypeError("eval_cached requires a read-only program without WRITE or COMMIT")
+        # Speculative epochs may collide with later live commits or a sibling branch.
+        # Check the backend too, since another VM may have opened the overlay.
+        if self._overlay_depth or getattr(self.backend, "in_speculative_overlay", False):
+            state = self.eval(program, verify_types=verify_types)
+            return CachedEpisode.from_state(state), False
         hit = self.cache.get(cache_key, current_epoch=self.backend.epoch)
         if hit is not None:
             return hit, True

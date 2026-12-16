@@ -12,7 +12,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from logit_vm.semiring import (
     EvaluatorKind,
@@ -382,6 +382,65 @@ class Instruction:
         )
 
     @classmethod
+    def score_graph(
+        cls,
+        dst: str,
+        rel_reg: str,
+        *,
+        graph: str | None = None,
+        edge_label: str | None = None,
+        weight_field: str | None = None,
+        hops: int = 1,
+        mode: SemiringMode = SemiringMode.MAX_PLUS,
+        gamma: float = 1.0,
+        ceiling: float | None = None,
+        cost: float = 1.0,
+    ) -> Instruction:
+        """Score reachable nodes or extend a frontier over directed, optionally weighted edges.
+
+        Without edge weights, promote Boolean reachability once by gamma and retain
+        existing evidence. A weight_field supplies signed additive edge logits.
+        """
+        return cls(
+            OpCode.SCORE_GRAPH,
+            dst=dst,
+            srcs=(rel_reg,),
+            params={
+                "graph": graph,
+                "edge_label": edge_label,
+                "weight_field": weight_field,
+                "hops": hops,
+                "mode": mode,
+                "gamma": gamma,
+                "ceiling": ceiling,
+            },
+            cost=cost,
+        )
+
+    def validate_graph_score(self) -> None:
+        """Check the same operands during static verification and unchecked VM steps."""
+        if not self.dst or len(self.srcs) != 1:
+            raise LVMTypeError("SCORE_GRAPH requires one source relation and a destination")
+        graph, label = self.params.get("graph"), self.params.get("edge_label")
+        weight = self.params.get("weight_field")
+        hops = self.params.get("hops", 1)
+        mode = self.params.get("mode", SemiringMode.MAX_PLUS)
+        if type(hops) is not int or hops < 0 or not isinstance(mode, SemiringMode):
+            raise LVMTypeError("SCORE_GRAPH requires nonnegative integer hops and a SemiringMode")
+        if graph is None:
+            if label is not None or weight is not None or hops != 1 or mode is not SemiringMode.MAX_PLUS:
+                raise LVMTypeError("SCORE_GRAPH traversal options require graph and edge_label")
+        elif not isinstance(graph, str) or not graph or not isinstance(label, str) or not label.isidentifier():
+            raise LVMTypeError("SCORE_GRAPH requires a graph name and an edge_label identifier")
+        if weight is not None and (not isinstance(weight, str) or not weight):
+            raise LVMTypeError("SCORE_GRAPH weight_field must name an edge property")
+        gain, cap = self.params.get("gamma", 1.0), self.params.get("ceiling")
+        if type(gain) not in (int, float) or not math.isfinite(gain) or gain <= 0:
+            raise LVMTypeError("SCORE_GRAPH gamma must be finite and positive")
+        if cap is not None and (type(cap) not in (int, float) or not math.isfinite(cap)):
+            raise LVMTypeError("SCORE_GRAPH ceiling must be finite")
+
+    @classmethod
     def pool_evidence(
         cls,
         dst: str,
@@ -503,10 +562,11 @@ class Program:
 
 @dataclass(frozen=True)
 class RegisterType:
-    """Static type descriptor for a VM register."""
+    """Static register type. LOGIT inputs must specify their payload via logit_kind."""
 
     reg_class: RegisterClass
     evaluator: EvaluatorKind = EvaluatorKind.EXACT
+    logit_kind: Literal["count_prior", "verdict"] | None = None
 
 
 @dataclass(frozen=True)
@@ -647,20 +707,25 @@ class TypeChecker:
                     raise LVMTypeError(f"Step {idx}: DISJOINT_LSE PROJECT forbidden on BOOL_REL")
                 env[inst.dst] = src_t
 
-            elif op is OpCode.TRAVERSE:
+            elif op in (OpCode.TRAVERSE, OpCode.SCORE_GRAPH):
+                if op is OpCode.SCORE_GRAPH:
+                    inst.validate_graph_score()
                 if not inst.dst or len(inst.srcs) != 1:
-                    raise LVMTypeError(f"Step {idx}: TRAVERSE requires 1 source and 1 dst")
+                    raise LVMTypeError(f"Step {idx}: {op.value} requires 1 source and 1 dst")
                 src_t = require_reg(inst.srcs[0], inst)
                 if src_t.reg_class not in (RegisterClass.BOOL_REL, RegisterClass.EV_REL):
-                    raise LVMTypeError(f"Step {idx}: TRAVERSE requires relation reg, got {src_t}")
-                graph = str(inst.params.get("graph", ""))
-                label = str(inst.params.get("edge_label", ""))
-                if gamma.graphs:
-                    if graph not in gamma.graphs:
+                    raise LVMTypeError(f"Step {idx}: {op.value} requires relation reg, got {src_t}")
+                graph = inst.params.get("graph")
+                label = inst.params.get("edge_label")
+                if gamma.graphs and (op is OpCode.TRAVERSE or graph is not None):
+                    if graph is None or graph not in gamma.graphs:
                         raise LVMTypeError(f"Step {idx}: unknown graph {graph!r}")
                     if gamma.graphs[graph] and label not in gamma.graphs[graph]:
                         raise LVMTypeError(f"Step {idx}: unknown edge label {graph}.{label}")
-                env[inst.dst] = src_t
+                env[inst.dst] = (
+                    RegisterType(RegisterClass.EV_REL, src_t.evaluator)
+                    if op is OpCode.SCORE_GRAPH else src_t
+                )
 
             elif op is OpCode.CALIBRATE_BOOL:
                 if not inst.dst or len(inst.srcs) != 1:
@@ -685,11 +750,11 @@ class TypeChecker:
                     raise LVMTypeError(f"Step {idx}: SET_COUNT_PRIOR kappa must be > 0")
                 if not math.isfinite(omc) or not (0.0 < omc <= 1.0):
                     raise LVMTypeError(f"Step {idx}: SET_COUNT_PRIOR omega_col must lie in (0, 1]")
-                env[inst.dst] = RegisterType(RegisterClass.LOGIT, EvaluatorKind.EXACT)
+                env[inst.dst] = RegisterType(RegisterClass.LOGIT, logit_kind="count_prior")
 
-            elif op in (OpCode.SCORE_TEXT, OpCode.SCORE_VECTOR, OpCode.SCORE_GRAPH):
-                if not inst.dst or len(inst.srcs) < 1:
-                    raise LVMTypeError(f"Step {idx}: {op.value} requires source reg(s) and 1 dst")
+            elif op in (OpCode.SCORE_TEXT, OpCode.SCORE_VECTOR):
+                if not inst.dst or len(inst.srcs) < 2:
+                    raise LVMTypeError(f"Step {idx}: {op.value} requires a relation, query and dst")
                 rel_t = require_reg(inst.srcs[0], inst)
                 for s in inst.srcs[1:]:
                     require_reg(s, inst)
@@ -698,9 +763,9 @@ class TypeChecker:
                 cp_reg = inst.params.get("count_prior_reg")
                 if cp_reg is not None:
                     cp_t = require_reg(str(cp_reg), inst)
-                    if cp_t.reg_class is not RegisterClass.LOGIT:
+                    if cp_t.reg_class is not RegisterClass.LOGIT or cp_t.logit_kind != "count_prior":
                         raise LVMTypeError(
-                            f"Step {idx}: {op.value} count_prior_reg must be LOGIT, got {cp_t}"
+                            f"Step {idx}: {op.value} count_prior_reg must be LOGIT (CountPrior), got {cp_t}"
                         )
                 env[inst.dst] = RegisterType(RegisterClass.EV_REL, rel_t.evaluator)
 
@@ -730,7 +795,7 @@ class TypeChecker:
                     )
                 if len(inst.srcs) == 2:
                     require_reg(inst.srcs[1], inst)
-                env[inst.dst] = RegisterType(RegisterClass.LOGIT, rel_t.evaluator)
+                env[inst.dst] = RegisterType(RegisterClass.LOGIT, rel_t.evaluator, "verdict")
 
             elif op in (OpCode.ACCUM, OpCode.ACCUM_TRIE):
                 if op is OpCode.ACCUM and len(inst.srcs) != 1:
@@ -745,9 +810,9 @@ class TypeChecker:
                     )
                 if len(inst.srcs) == 2:
                     ver_t = require_reg(inst.srcs[1], inst)
-                    if ver_t.reg_class is not RegisterClass.LOGIT:
+                    if ver_t.reg_class is not RegisterClass.LOGIT or ver_t.logit_kind != "verdict":
                         raise LVMTypeError(
-                            f"Step {idx}: ACCUM_TRIE verify_reg must be LOGIT, got {ver_t}"
+                            f"Step {idx}: ACCUM_TRIE verify_reg must be LOGIT (AnswerabilityVerdict), got {ver_t}"
                         )
 
             elif op in (OpCode.WRITE, OpCode.COMMIT):
