@@ -22,6 +22,8 @@ from logit_vm import (
     Transition,
     UQABackend,
     VMState,
+    WriteDelta,
+    WriteOp,
     log_softmax_masked,
 )
 
@@ -193,3 +195,207 @@ def test_interactive_chain_of_instruction_with_uqa_backend() -> None:
         assert cand.final_vm_state is not None
         assert cand.final_vm_state.omega["Meta"] > cand.final_vm_state.omega["PhotoCorp"]
         assert cand.program.instructions[-1].opcode is OpCode.HALT
+
+
+def test_astar_isolates_rejected_write_commit_branch_from_live_db() -> None:
+    """P0 regression: rejected A* branches executing WRITE+COMMIT must NEVER mutate the live DB."""
+    with UQABackend() as db:
+        db.create_document_table("docs", ["body"])
+        db.add_document("docs", 1, {"body": "baseline document"})
+        vm = LogitVM(db, type_context=db.build_type_context())
+
+        # Write branch scores higher at step 0 so A* expands WRITE + COMMIT before NOOP HALT wins!
+        grammar = FiniteStateGrammar(
+            initial_state="q0",
+            accepting_states=["q_acc"],
+            transitions={
+                "q0": [
+                    Transition(
+                        "branch_write",
+                        "q_written",
+                        Instruction.write(
+                            WriteDelta(WriteOp.INSERT, "docs", 2, {"body": "leaked speculative row"})
+                        ),
+                        step_cost=0.0,
+                    ),
+                    Transition("branch_noop", "q_noop", Instruction.noop(), step_cost=0.0),
+                ],
+                "q_written": [
+                    Transition("do_commit", "q_committed", Instruction.commit(), step_cost=0.0),
+                ],
+                "q_committed": [
+                    Transition("halt_write", "q_acc", Instruction.halt(), step_cost=10.0),
+                ],
+                "q_noop": [
+                    Transition("halt_noop", "q_acc", Instruction.halt(), step_cost=0.0),
+                ],
+            },
+        )
+
+        def scorer(state: str, trs: object, _hist: tuple[str, ...], _vm: VMState | None) -> dict[str, float]:
+            if state == "q0":
+                return {"branch_write": 2.0, "branch_noop": 0.0}
+            return {t.fragment_id: 0.0 for t in trs}  # type: ignore[attr-defined]
+
+        astar = AStarCompiler(grammar, max_length=6, cost_weight=1.0)
+        cand, stats = astar.compile(scorer, vm=vm)
+
+        # Prove A* genuinely stepped WRITE + COMMIT on the rejected branch, yet NOOP HALT won
+        assert stats.partial_db_steps >= 3
+        assert cand.program == Program.noop_halt()
+        # Live DB MUST remain completely untouched at epoch 0
+        assert db.epoch == 0
+        assert db.engine.get_document("docs", 2) is None
+        assert db.engine.document_count("docs") == 1
+
+
+def test_astar_isolates_competing_write_then_read_branches_and_commits_only_after_selection() -> None:
+    """P0 regression: competing WRITE+COMMIT+READ branches stay mutually isolated & pure during search."""
+    with UQABackend() as db:
+        db.create_document_table("docs", ["body"])
+        for i in range(1, 11):
+            db.add_document("docs", i, {"body": f"background corpus note {i}", "ent": f"BG_{i}"})
+        vm = LogitVM(db, type_context=db.build_type_context(), output_domain=["Hyperion", "Orion"])
+
+        grammar = FiniteStateGrammar(
+            initial_state="q0",
+            accepting_states=["q_acc"],
+            transitions={
+                "q0": [
+                    Transition(
+                        "w_hyperion",
+                        "qa1",
+                        Instruction.write(
+                            WriteDelta(
+                                WriteOp.INSERT,
+                                "docs",
+                                99,
+                                {"body": "hyperion beacon launch", "ent": "Hyperion"},
+                            )
+                        ),
+                    ),
+                    Transition(
+                        "w_orion",
+                        "qb1",
+                        Instruction.write(
+                            WriteDelta(
+                                WriteOp.INSERT,
+                                "docs",
+                                99,
+                                {"body": "orion beacon launch", "ent": "Orion"},
+                            )
+                        ),
+                    ),
+                    Transition(
+                        "ro_load",
+                        "qc1",
+                        Instruction.load_symbol("q", "hyperion"),
+                    ),
+                ],
+                "qa1": [Transition("ca", "qa2", Instruction.commit())],
+                "qa2": [Transition("la", "qa3", Instruction.load_symbol("q", "hyperion"))],
+                "qa3": [Transition("sa", "qa4", Instruction.seek_term("r0", "q", table="docs", field="body"))],
+                "qa4": [Transition("ta", "qa5", Instruction.score_text("r1", "r0", "q", table="docs", field="body"))],
+                "qa5": [Transition("pa", "qa6", Instruction.project("r2", "r1", table="docs", field="ent"))],
+                "qa6": [Transition("aa", "q_acc", Instruction.accum("r2"))],
+                "qb1": [Transition("cb", "qb2", Instruction.commit())],
+                "qb2": [Transition("lb", "qb3", Instruction.load_symbol("q", "hyperion"))],
+                "qb3": [Transition("sb", "q_acc", Instruction.seek_term("r0", "q", table="docs", field="body"))],
+                "qc1": [Transition("sc", "q_acc", Instruction.seek_term("r0", "q", table="docs", field="body"))],
+            },
+        )
+
+        def scorer(state: str, trs: object, _hist: tuple[str, ...], _vm: VMState | None) -> dict[str, float]:
+            if state == "q0":
+                return {"w_hyperion": 2.0, "w_orion": 1.0, "ro_load": 0.0}
+            return {t.fragment_id: 0.0 for t in trs}  # type: ignore[attr-defined]
+
+        astar = AStarCompiler(grammar, max_length=10)
+        top3, _ = astar.compile_top_k(scorer, k=3, vm=vm)
+        by_head = {c.fragment_ids[0]: c for c in top3}
+
+        # Live DB MUST remain untouched after compile_top_k!
+        assert db.epoch == 0
+        assert db.engine.get_document("docs", 99) is None
+        assert db.engine.document_count("docs") == 10
+
+        # Branch A saw its own Hyperion doc; Branch B saw Orion (not Hyperion); Branch C saw base DB
+        cand_a = by_head["w_hyperion"]
+        cand_b = by_head["w_orion"]
+        cand_c = by_head["ro_load"]
+        assert cand_a.final_vm_state is not None and cand_a.final_vm_state.epoch == 1
+        assert 99 in cand_a.final_vm_state.registers["r0"]
+        assert cand_a.final_vm_state.omega["Hyperion"] > 0.0
+        assert cand_b.final_vm_state is not None and cand_b.final_vm_state.epoch == 1
+        assert len(cand_b.final_vm_state.registers["r0"]) == 0
+        assert cand_c.final_vm_state is not None and cand_c.final_vm_state.epoch == 0
+        assert len(cand_c.final_vm_state.registers["r0"]) == 0
+
+        # Executing the selected winner applies COMMIT ONCE to live DB with identical omega
+        live_st = vm.eval(cand_a.program)
+        assert db.epoch == 1
+        assert db.engine.get_document("docs", 99) is not None
+        assert live_st.omega == pytest.approx(cand_a.final_vm_state.omega)
+
+
+def test_astar_sql_pk_winner_and_greedy_deadend_write_isolation() -> None:
+    """P0 regression: winning SQL PK INSERT commits cleanly on vm.eval(); Greedy dead-end does not leak."""
+    with UQABackend() as db:
+        db.create_sql_table("items", "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+        db.execute_sql("INSERT INTO items (id, val) VALUES ($1, $2)", [1, "init"])
+        vm = LogitVM(db, type_context=db.build_type_context())
+
+        win_grammar = FiniteStateGrammar(
+            initial_state="q0",
+            accepting_states=["q_acc"],
+            transitions={
+                "q0": [
+                    Transition(
+                        "ins",
+                        "q1",
+                        Instruction.write(WriteDelta(WriteOp.INSERT, "items", 2, {"val": "chosen"})),
+                    )
+                ],
+                "q1": [Transition("com", "q_acc", Instruction.commit())],
+            },
+        )
+        cand, _ = AStarCompiler(win_grammar, max_length=4).compile(
+            lambda _s, trs, _h, _v: {t.fragment_id: 0.0 for t in trs}, vm=vm
+        )
+        # Before executing chosen program, live DB has NOT been mutated (avoids duplicate PK on eval!)
+        assert db.epoch == 0
+        assert db.execute_sql("SELECT id, val FROM items ORDER BY id") == [{"id": 1, "val": "init"}]
+
+        vm.eval(cand.program)
+        assert db.epoch == 1
+        assert db.execute_sql("SELECT id, val FROM items ORDER BY id") == [
+            {"id": 1, "val": "init"},
+            {"id": 2, "val": "chosen"},
+        ]
+
+        # GreedyCompiler executing WRITE+COMMIT then hitting a dead-end MUST NOT leak to live DB
+        deadend_grammar = FiniteStateGrammar(
+            initial_state="q0",
+            accepting_states=["q_acc"],
+            transitions={
+                "q0": [
+                    Transition(
+                        "ins_dead",
+                        "q1",
+                        Instruction.write(WriteDelta(WriteOp.INSERT, "items", 3, {"val": "dead"})),
+                    )
+                ],
+                "q1": [Transition("com_dead", "q_dead", Instruction.commit())],
+            },
+        )
+        g_cand, g_stats = GreedyCompiler(deadend_grammar, max_length=4).compile(
+            lambda _s, trs, _h, _v: {t.fragment_id: 0.0 for t in trs}, vm=vm
+        )
+        assert g_stats.fell_back_to_noop
+        assert g_cand.program == Program.noop_halt()
+        assert db.epoch == 1
+        assert db.execute_sql("SELECT id, val FROM items ORDER BY id") == [
+            {"id": 1, "val": "init"},
+            {"id": 2, "val": "chosen"},
+        ]
+

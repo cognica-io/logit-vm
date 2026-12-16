@@ -565,6 +565,18 @@ class EpochStats:
         default_factory=dict
     )
 
+    def copy(self) -> EpochStats:
+        """Return an independent shallow-to-dict copy for atomic rollback and speculative overlays."""
+        return EpochStats(
+            epoch=self.epoch,
+            table_doc_counts=dict(self.table_doc_counts),
+            table_default_rates=dict(self.table_default_rates),
+            table_default_counts=dict(self.table_default_counts),
+            relation_mean_fanouts=dict(self.relation_mean_fanouts),
+            scoring_params={k: dict(v) for k, v in self.scoring_params.items()},
+            query_calibrations=dict(self.query_calibrations),
+        )
+
     def advance_epoch(self, affected_tables: Sequence[str] | None = None) -> int:
         """Advance transaction epoch tau -> tau + 1 and invalidate drifted caches."""
         self.epoch += 1

@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -49,6 +50,8 @@ class VMState:
     """Mutable execution state s = (pc, rho, M_tau, omega, sigma_ep) (§3.3).
 
     Supports copy-on-write `.fork()` for isolated interactive beam compilation (§5.1.2, Prop. 13.8.1).
+    Forked states execute in speculative mode by default so branch-local COMMITs remain isolated
+    from the live database backend until a selected program is explicitly evaluated or committed.
     """
 
     pc: int = 0
@@ -59,9 +62,18 @@ class VMState:
     epoch: int = 0
     halted: bool = False
     trace: list[str] = field(default_factory=list)
+    speculative: bool = False
+    staged_commits: tuple[tuple[WriteDelta, ...], ...] = ()
+    base_epoch: int | None = None
 
-    def fork(self) -> VMState:
-        """Copy-on-write branch fork isolating registers and pending write buffers."""
+    def fork(self, *, speculative: bool | None = None) -> VMState:
+        """Copy-on-write branch fork isolating registers, write buffers, and branch-local COMMITs."""
+        is_spec = True if speculative is None else speculative
+        base_ep = (
+            self.epoch
+            if not self.speculative
+            else (self.epoch if self.base_epoch is None else self.base_epoch)
+        )
         return VMState(
             pc=self.pc,
             registers=dict(self.registers),
@@ -71,6 +83,9 @@ class VMState:
             epoch=self.epoch,
             halted=self.halted,
             trace=list(self.trace),
+            speculative=is_spec,
+            staged_commits=self.staged_commits,
+            base_epoch=base_ep,
         )
 
 
@@ -151,12 +166,44 @@ class LogitVM:
         ] = dict(verifiers or {})
         self.cache = EpisodeCache()
 
-    def initial_state(self, registers: Mapping[str, Any] | None = None) -> VMState:
+    def initial_state(
+        self,
+        registers: Mapping[str, Any] | None = None,
+        *,
+        speculative: bool = False,
+    ) -> VMState:
+        cur_epoch = self.backend.epoch
         return VMState(
             pc=0,
             registers=dict(registers or {}),
-            epoch=self.backend.epoch,
+            epoch=cur_epoch,
+            speculative=speculative,
+            staged_commits=(),
+            base_epoch=cur_epoch,
         )
+
+    @contextmanager
+    def execution_scope(self, state: VMState) -> Iterator[None]:
+        """Run backend reads within `state`'s isolated speculative overlay when staged commits exist."""
+        if state.speculative and state.staged_commits:
+            with self.backend.speculative_overlay(state.staged_commits):
+                yield
+        else:
+            yield
+
+    def commit_speculative(self, state: VMState) -> int:
+        """Atomically apply staged speculative COMMITs from `state` to the live backend."""
+        if state.base_epoch is not None and state.base_epoch != self.backend.epoch:
+            raise LVMExecutionError(
+                f"Cannot commit stale speculative VMState: expected backend epoch "
+                f"{state.base_epoch}, got {self.backend.epoch}"
+            )
+        new_epoch = self.backend.apply_commit_batches(state.staged_commits)
+        state.staged_commits = ()
+        state.speculative = False
+        state.epoch = new_epoch
+        state.base_epoch = new_epoch
+        return new_epoch
 
     def step(self, state: VMState, inst: Instruction) -> VMState:
         """Small-step deterministic transition delta(s, a) -> s' (§3.5)."""
@@ -172,7 +219,9 @@ class LogitVM:
 
         if op is OpCode.HALT:
             state.halted = True
-            state.epoch = self.backend.epoch
+            if not state.speculative:
+                state.epoch = self.backend.epoch
+                state.base_epoch = self.backend.epoch
             return state
 
         if op is OpCode.LOAD_SYMBOL:
@@ -184,25 +233,27 @@ class LogitVM:
             if not inst.dst:
                 raise LVMExecutionError("SEEK_TERM requires dst register")
             term = str(state.registers[inst.srcs[0]])
-            state.registers[inst.dst] = self.backend.seek_term(
-                table=str(inst.params["table"]),
-                field=str(inst.params["field"]),
-                query=term,
-                top_k=int(inst.params.get("top_k", 500)),
-            )
+            with self.execution_scope(state):
+                state.registers[inst.dst] = self.backend.seek_term(
+                    table=str(inst.params["table"]),
+                    field=str(inst.params["field"]),
+                    query=term,
+                    top_k=int(inst.params.get("top_k", 500)),
+                )
 
         elif op is OpCode.SEEK_VECTOR:
             if not inst.dst:
                 raise LVMExecutionError("SEEK_VECTOR requires dst register")
             qvec = state.registers[inst.srcs[0]]
-            state.registers[inst.dst] = self.backend.seek_vector(
-                table=str(inst.params["table"]),
-                field=str(inst.params["field"]),
-                query_vector=qvec,
-                k=int(inst.params.get("k", 10)),
-                filter_sql=inst.params.get("filter_sql"),
-                estimated_selectivity=inst.params.get("estimated_selectivity"),
-            )
+            with self.execution_scope(state):
+                state.registers[inst.dst] = self.backend.seek_vector(
+                    table=str(inst.params["table"]),
+                    field=str(inst.params["field"]),
+                    query_vector=qvec,
+                    k=int(inst.params.get("k", 10)),
+                    filter_sql=inst.params.get("filter_sql"),
+                    estimated_selectivity=inst.params.get("estimated_selectivity"),
+                )
 
         elif op is OpCode.FILTER:
             if not inst.dst:
@@ -265,21 +316,23 @@ class LogitVM:
                 fld = inst.params.get("field")
                 if not table or not fld:
                     raise LVMExecutionError("PROJECT requires either projection_name or (table, field)")
-                state.registers[inst.dst] = self.backend.project_field(
-                    rel, str(table), str(fld), mode=mode
-                )
+                with self.execution_scope(state):
+                    state.registers[inst.dst] = self.backend.project_field(
+                        rel, str(table), str(fld), mode=mode
+                    )
 
         elif op is OpCode.TRAVERSE:
             if not inst.dst:
                 raise LVMExecutionError("TRAVERSE requires dst register")
             frontier = self._require_relation(state, inst.srcs[0])
-            state.registers[inst.dst] = self.backend.traverse_graph(
-                frontier,
-                graph=str(inst.params["graph"]),
-                edge_label=str(inst.params["edge_label"]),
-                hops=int(inst.params.get("hops", 1)),
-                mode=inst.params.get("mode", SemiringMode.MAX_PLUS),
-            )
+            with self.execution_scope(state):
+                state.registers[inst.dst] = self.backend.traverse_graph(
+                    frontier,
+                    graph=str(inst.params["graph"]),
+                    edge_label=str(inst.params["edge_label"]),
+                    hops=int(inst.params.get("hops", 1)),
+                    mode=inst.params.get("mode", SemiringMode.MAX_PLUS),
+                )
 
         elif op is OpCode.CALIBRATE_BOOL:
             if not inst.dst:
@@ -319,31 +372,33 @@ class LogitVM:
                 cp_obj = cp_raw
                 exp_rel = cp_raw.r_q_plus
                 kap = cp_raw.kappa
-            state.registers[inst.dst] = self.backend.score_text(
-                rel,
-                table=str(inst.params["table"]),
-                field=str(inst.params["field"]),
-                query=query,
-                expected_relevant=exp_rel,
-                kappa=kap,
-                ceiling=inst.params.get("ceiling"),
-                count_prior=cp_obj,
-                scope_size=inst.params.get("scope_size"),
-                is_unique_key=bool(inst.params.get("is_unique_key", False)),
-            )
+            with self.execution_scope(state):
+                state.registers[inst.dst] = self.backend.score_text(
+                    rel,
+                    table=str(inst.params["table"]),
+                    field=str(inst.params["field"]),
+                    query=query,
+                    expected_relevant=exp_rel,
+                    kappa=kap,
+                    ceiling=inst.params.get("ceiling"),
+                    count_prior=cp_obj,
+                    scope_size=inst.params.get("scope_size"),
+                    is_unique_key=bool(inst.params.get("is_unique_key", False)),
+                )
 
         elif op is OpCode.SCORE_VECTOR:
             if not inst.dst:
                 raise LVMExecutionError("SCORE_VECTOR requires dst register")
             rel = self._require_relation(state, inst.srcs[0])
             qvec = state.registers[inst.srcs[1]]
-            state.registers[inst.dst] = self.backend.score_vector(
-                rel,
-                table=str(inst.params["table"]),
-                field=str(inst.params["field"]),
-                query_vector=qvec,
-                ceiling=inst.params.get("ceiling"),
-            )
+            with self.execution_scope(state):
+                state.registers[inst.dst] = self.backend.score_vector(
+                    rel,
+                    table=str(inst.params["table"]),
+                    field=str(inst.params["field"]),
+                    query_vector=qvec,
+                    ceiling=inst.params.get("ceiling"),
+                )
 
         elif op is OpCode.POOL_EVIDENCE:
             if not inst.dst:
@@ -361,7 +416,8 @@ class LogitVM:
             ver_name = str(inst.params.get("verifier", "default"))
             omega_col = float(inst.params.get("omega_col", 1.0))
             if ver_name in self.verifiers:
-                verdict = self.verifiers[ver_name](rel, query_obj, state)
+                with self.execution_scope(state):
+                    verdict = self.verifiers[ver_name](rel, query_obj, state)
             else:
                 # Default deterministic diagnostic verifier using DiagBundle (phi_diag)
                 diag = rel.diag
@@ -429,7 +485,7 @@ class LogitVM:
                 rel,
                 self.tokenizer,
                 surface_forms=self.surface_forms,
-                epoch=self.backend.epoch,
+                epoch=state.epoch if state.speculative else self.backend.epoch,
                 max_boost=inst.params.get("max_boost"),
                 pi_ans=pi_ans,
                 omega_col=omega_col,
@@ -443,15 +499,27 @@ class LogitVM:
             state.write_buffer.append(delta)
 
         elif op is OpCode.COMMIT:
-            new_epoch = self.backend.apply_commit(state.write_buffer)
-            state.write_buffer.clear()
-            state.epoch = new_epoch
+            if state.speculative:
+                if state.write_buffer:
+                    deltas = tuple(state.write_buffer)
+                    with self.backend.speculative_overlay(state.staged_commits):
+                        new_epoch = self.backend.apply_commit(deltas)
+                    state.staged_commits = (*state.staged_commits, deltas)
+                    state.write_buffer.clear()
+                    state.epoch = new_epoch
+            else:
+                new_epoch = self.backend.apply_commit(state.write_buffer)
+                state.write_buffer.clear()
+                state.epoch = new_epoch
+                state.base_epoch = new_epoch
 
         else:
             raise LVMExecutionError(f"Unsupported instruction opcode: {op!r}")
 
         state.pc += 1
-        state.epoch = self.backend.epoch
+        if not state.speculative:
+            state.epoch = self.backend.epoch
+            state.base_epoch = self.backend.epoch
         return state
 
     def eval(
@@ -465,12 +533,18 @@ class LogitVM:
         if verify_types and self.type_context is not None:
             TypeChecker.verify(program, self.type_context)
 
-        state = initial_state.fork() if initial_state is not None else self.initial_state()
+        state = (
+            initial_state.fork(speculative=initial_state.speculative)
+            if initial_state is not None
+            else self.initial_state(speculative=False)
+        )
         n = len(program.instructions)
         while not state.halted and state.pc < n:
             state = self.step(state, program.instructions[state.pc])
         state.halted = True
-        state.epoch = self.backend.epoch
+        if not state.speculative:
+            state.epoch = self.backend.epoch
+            state.base_epoch = self.backend.epoch
         return state
 
     def eval_cached(

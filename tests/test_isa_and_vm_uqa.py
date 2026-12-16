@@ -18,6 +18,7 @@ from logit_vm import (
     EvaluatorKind,
     Instruction,
     LogitVM,
+    LVMExecutionError,
     LVMTypeError,
     Program,
     SemiringMode,
@@ -567,4 +568,154 @@ def test_section_4_2_ceiling_nonlinear_llr_feasibility_and_boundary_contracts() 
         assert ev_cal.diag is not None and ev_cal.diag.boundary_status == "ok"
         assert ev_cal.weights[1] <= float(sp_logit(0.6) - sp_logit(2.0 / 20.0)) + 1e-9
         assert ev_cal.weights[1] > ev_cal.e_null
+
+
+def test_atomic_commit_rolls_back_on_partial_failure_preserving_cache_consistency() -> None:
+    """P0 regression: partial COMMIT failure rolls back ALL doc/SQL mutations, stats, and caches."""
+    with UQABackend() as db:
+        db.create_document_table("mem", ["body"], vector_fields={"emb": 3})
+        db.add_document(
+            "mem",
+            1,
+            {"body": "quantum architecture design breakthrough"},
+            vectors={"emb": [1.0, 0.0, 0.0]},
+        )
+        for i in range(2, 12):
+            db.add_document(
+                "mem",
+                i,
+                {"body": f"classical storage archive note {i}"},
+                vectors={"emb": [0.0, 1.0, 0.0]},
+            )
+        db.create_sql_table(
+            "items",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+        )
+        db.execute_sql("INSERT INTO items (id, label) VALUES ($1, $2)", [1, "orig"])
+
+        vm = LogitVM(db, type_context=db.build_type_context(), output_domain=[1, 100])
+        read_prog = Program.from_instructions(
+            [
+                Instruction.load_symbol("q", "quantum architecture"),
+                Instruction.seek_term("r0", "q", table="mem", field="body"),
+                Instruction.score_text("r1", "r0", "q", table="mem", field="body"),
+                Instruction.accum("r1"),
+                Instruction.halt(),
+            ]
+        )
+
+        ep0, hit0 = vm.eval_cached("q1", read_prog)
+        assert not hit0 and ep0.epoch == 0
+
+        # Case A: First INSERT succeeds inside tx, second INSERT targets nonexistent table -> FULL rollback
+        bad_table_prog = Program.from_instructions(
+            [
+                Instruction.write(
+                    WriteDelta(WriteOp.INSERT, "mem", 100, {"body": "quantum architecture ghost"})
+                ),
+                Instruction.write(
+                    WriteDelta(WriteOp.INSERT, "nonexistent_table", 101, {"body": "boom"})
+                ),
+                Instruction.commit(),
+                Instruction.halt(),
+            ]
+        )
+        with pytest.raises(LVMExecutionError, match="unknown table"):
+            vm.eval(bad_table_prog, verify_types=False)
+
+        assert db.epoch == 0
+        assert db.engine.get_document("mem", 100) is None
+        assert db.engine.document_count("mem") == 11
+        assert db.stats.table_doc_counts["mem"] == 11
+        # Cached query and direct query MUST remain 100% identical after failed COMMIT
+        ep_after, hit_after = vm.eval_cached("q1", read_prog)
+        direct_after = vm.eval(read_prog)
+        assert hit_after and ep_after.epoch == 0
+        assert ep_after.omega == direct_after.omega
+
+        # Case B: Mixed doc + SQL batch fails on SQL PRIMARY KEY constraint -> rolls back BOTH tables
+        with pytest.raises(LVMExecutionError, match="COMMIT failed"):
+            db.apply_commit(
+                [
+                    WriteDelta(WriteOp.INSERT, "mem", 102, {"body": "quantum mixed ghost"}),
+                    WriteDelta(WriteOp.INSERT, "items", 2, {"label": "temp_row"}),
+                    WriteDelta(WriteOp.INSERT, "items", 1, {"label": "duplicate_pk"}),
+                ]
+            )
+        assert db.epoch == 0
+        assert db.engine.get_document("mem", 102) is None
+        assert db.engine.document_count("mem") == 11
+        assert db.execute_sql("SELECT id, label FROM items ORDER BY id") == [
+            {"id": 1, "label": "orig"}
+        ]
+
+        # Case C: DELETE of vector-backed doc followed by invalid record_id -> doc & witness vector preserved
+        with pytest.raises(LVMExecutionError, match="integer record_id"):
+            db.apply_commit(
+                [
+                    WriteDelta(WriteOp.DELETE, "mem", 1),
+                    WriteDelta(WriteOp.INSERT, "mem", "not_an_int", {"body": "bad"}),
+                ]
+            )
+        assert db.epoch == 0
+        assert db.engine.get_document("mem", 1) is not None
+        assert db.get_witness_vector("mem", "emb", 1) == (1.0, 0.0, 0.0)
+        assert 1 in db.seek_vector("mem", "emb", [1.0, 0.0, 0.0], k=1)
+
+        # Case D: Subsequent valid COMMIT succeeds atomically and invalidates EpisodeCache cleanly
+        good_prog = Program.from_instructions(
+            [
+                Instruction.write(
+                    WriteDelta(WriteOp.INSERT, "mem", 100, {"body": "quantum architecture update"})
+                ),
+                Instruction.write(WriteDelta(WriteOp.INSERT, "items", 2, {"label": "committed"})),
+                Instruction.commit(),
+                Instruction.halt(),
+            ]
+        )
+        st_ok = vm.eval(good_prog)
+        assert st_ok.epoch == 1 and db.epoch == 1
+        assert db.engine.get_document("mem", 100) is not None
+        assert len(db.execute_sql("SELECT id FROM items")) == 2
+        ep1, hit1 = vm.eval_cached("q1", read_prog)
+        assert not hit1 and ep1.epoch == 1
+        assert ep1.omega == vm.eval(read_prog).omega
+
+
+def test_vm_state_fork_isolates_branch_local_commits_and_reads() -> None:
+    """P0 regression: direct VMState.fork() isolates branch-local COMMITs from live DB and siblings."""
+    with UQABackend() as db:
+        db.create_document_table("items", ["body"])
+        db.add_document("items", 1, {"body": "alpha baseline"})
+        vm = LogitVM(db, type_context=db.build_type_context())
+
+        base = vm.initial_state()
+        b1 = base.fork()
+        b2 = base.fork()
+
+        # Branch 1 commits doc 2 speculatively and reads it back
+        vm.step(b1, Instruction.write(WriteDelta(WriteOp.INSERT, "items", 2, {"body": "hyperion secret"})))
+        vm.step(b1, Instruction.commit())
+        vm.step(b1, Instruction.load_symbol("q", "hyperion"))
+        vm.step(b1, Instruction.seek_term("r0", "q", table="items", field="body"))
+
+        assert b1.speculative is True
+        assert b1.epoch == 1
+        assert 2 in b1.registers["r0"]
+
+        # Live DB and sibling Branch 2 remain 100% isolated at epoch 0
+        assert db.epoch == 0
+        assert db.engine.get_document("items", 2) is None
+        vm.step(b2, Instruction.load_symbol("q", "hyperion"))
+        vm.step(b2, Instruction.seek_term("r0", "q", table="items", field="body"))
+        assert b2.epoch == 0
+        assert len(b2.registers["r0"]) == 0
+
+        # Explicit materialization of chosen branch commits atomically; stale sibling commit is rejected
+        new_ep = vm.commit_speculative(b1)
+        assert new_ep == 1 and db.epoch == 1
+        assert db.engine.get_document("items", 2) is not None
+        with pytest.raises(LVMExecutionError, match="stale speculative"):
+            vm.commit_speculative(b2)
+
 

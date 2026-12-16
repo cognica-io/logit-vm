@@ -8,7 +8,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -118,6 +119,12 @@ class DatabaseBackend(Protocol):
 
     def apply_commit(self, deltas: Sequence[WriteDelta]) -> int: ...
 
+    def apply_commit_batches(self, batches: Sequence[Sequence[WriteDelta]]) -> int: ...
+
+    def speculative_overlay(
+        self, staged_commits: Sequence[Sequence[WriteDelta]]
+    ) -> AbstractContextManager[None]: ...
+
     def close(self) -> None: ...
 
 
@@ -139,12 +146,15 @@ class UQABackend:
         self._sql_tables: set[str] = set()
         self._vector_evaluators: dict[tuple[str, str], EvaluatorKind] = {}
         self._graphs: dict[str, set[str]] = {}
-        # Cache of last raw vector scores per (table, field) for immediate SCORE_VECTOR
-        self._last_vector_scores: dict[tuple[str, str], dict[int, float]] = {}
+        # Cache of last raw vector scores per (table, field), tagged by query vector
+        self._last_vector_scores: dict[tuple[str, str], tuple[tuple[float, ...], dict[int, float]]] = {}
         # Lightweight zero-extra-scan IDF statistics & witness vector store for DiagBundle / VERIFY_WITNESS
         self._term_df: dict[tuple[str, str], dict[str, int]] = {}
         self._term_df_counts: dict[str, int] = {}
         self._witness_vectors: dict[tuple[str, str, int], tuple[float, ...]] = {}
+        # Explicit ACID transaction nesting depth (0 = autocommit, >0 = active BEGIN/SAVEPOINT)
+        self._tx_depth: int = 0
+        self._savepoint_seq: int = 0
 
     def __enter__(self) -> UQABackend:
         return self
@@ -448,7 +458,8 @@ class UQABackend:
             hits = self._engine.knn_search(table, field, list(query_vector), top_k=pool_k)
             scores = {int(r["doc_id"]): float(r["score"]) for r in hits[:k]}
 
-        self._last_vector_scores[(table, field)] = scores
+        qvec_key = tuple(float(x) for x in query_vector)
+        self._last_vector_scores[(table, field)] = (qvec_key, scores)
         return LogitRelation.boolean_embedding(scores.keys(), evaluator=ev_kind)
 
     def score_vector(
@@ -461,7 +472,13 @@ class UQABackend:
         ceiling: float | None = None,
     ) -> LogitRelation[int]:
         """Tail-unit log-linear cosine LLR scorer over vector candidates (§4.8)."""
-        cached = self._last_vector_scores.get((table, field))
+        qvec_key = tuple(float(x) for x in query_vector)
+        cached_entry = self._last_vector_scores.get((table, field))
+        cached: dict[int, float] | None = (
+            cached_entry[1]
+            if (cached_entry is not None and cached_entry[0] == qvec_key)
+            else None
+        )
         if cached is None or not (rel.support() <= cached.keys()):
             # Re-score via vector lookup if candidate relation wasn't just produced by seek_vector
             if table in self._sql_tables:
@@ -476,7 +493,7 @@ class UQABackend:
                 k_req = max(self._engine.document_count(table), len(rel), 10)
                 hits = self._engine.knn_search(table, field, list(query_vector), top_k=k_req)
                 cached = {int(r["doc_id"]): float(r["score"]) for r in hits}
-            self._last_vector_scores[(table, field)] = cached
+            self._last_vector_scores[(table, field)] = (qvec_key, cached)
 
         return score_vector_tail_llr(
             rel,
@@ -539,54 +556,237 @@ class UQABackend:
             edges_evaluator=EvaluatorKind.EXACT,
         )
 
+    @contextmanager
+    def _engine_transaction(self) -> Iterator[None]:
+        """Open a top-level ACID BEGIN/COMMIT/ROLLBACK or nested SAVEPOINT on UQA."""
+        if self._tx_depth == 0:
+            self._engine.sql("BEGIN")
+            self._tx_depth += 1
+            committed = False
+            try:
+                yield
+                self._engine.sql("COMMIT")
+                committed = True
+            except BaseException:
+                if not committed:
+                    with suppress(Exception):
+                        self._engine.sql("ROLLBACK")
+                raise
+            finally:
+                self._tx_depth -= 1
+        else:
+            self._savepoint_seq += 1
+            sp = f"lvm_sp_{self._savepoint_seq}"
+            self._engine.sql(f"SAVEPOINT {sp}")
+            self._tx_depth += 1
+            released = False
+            try:
+                yield
+                self._engine.sql(f"RELEASE SAVEPOINT {sp}")
+                released = True
+            except BaseException:
+                if not released:
+                    with suppress(Exception):
+                        self._engine.sql(f"ROLLBACK TO SAVEPOINT {sp}")
+                        self._engine.sql(f"RELEASE SAVEPOINT {sp}")
+                raise
+            finally:
+                self._tx_depth -= 1
+
+    def _snapshot_python_state(
+        self,
+    ) -> tuple[
+        EpochStats,
+        dict[str, int],
+        dict[tuple[str, str], tuple[tuple[float, ...], dict[int, float]]],
+        dict[tuple[str, str, int], tuple[float, ...]],
+    ]:
+        return (
+            self._stats.copy(),
+            dict(self._term_df_counts),
+            {k: (v[0], dict(v[1])) for k, v in self._last_vector_scores.items()},
+            dict(self._witness_vectors),
+        )
+
+    def _restore_python_state(
+        self,
+        snap: tuple[
+            EpochStats,
+            dict[str, int],
+            dict[tuple[str, str], tuple[tuple[float, ...], dict[int, float]]],
+            dict[tuple[str, str, int], tuple[float, ...]],
+        ],
+    ) -> None:
+        self._stats, self._term_df_counts, self._last_vector_scores, self._witness_vectors = snap
+
+    @contextmanager
+    def speculative_overlay(
+        self, staged_commits: Sequence[Sequence[WriteDelta]]
+    ) -> Iterator[None]:
+        """Run reads or trial COMMITs on an isolated branch view, always rolling back on exit.
+
+        Guarantees that speculative search branches (e.g., A* / Greedy compilation or direct
+        `VMState.fork()` branches) see their own committed writes without ever mutating the
+        live database, epoch counter, calibration stats, or caches.
+        """
+        saved = self._snapshot_python_state()
+        if self._tx_depth == 0:
+            self._engine.sql("BEGIN")
+            self._tx_depth += 1
+            try:
+                for batch in staged_commits:
+                    if batch:
+                        self.apply_commit(batch)
+                yield
+            finally:
+                try:
+                    self._engine.sql("ROLLBACK")
+                finally:
+                    self._tx_depth -= 1
+                    self._restore_python_state(saved)
+        else:
+            self._savepoint_seq += 1
+            sp = f"lvm_spec_{self._savepoint_seq}"
+            self._engine.sql(f"SAVEPOINT {sp}")
+            self._tx_depth += 1
+            try:
+                for batch in staged_commits:
+                    if batch:
+                        self.apply_commit(batch)
+                yield
+            finally:
+                try:
+                    self._engine.sql(f"ROLLBACK TO SAVEPOINT {sp}")
+                    self._engine.sql(f"RELEASE SAVEPOINT {sp}")
+                finally:
+                    self._tx_depth -= 1
+                    self._restore_python_state(saved)
+
     def apply_commit(self, deltas: Sequence[WriteDelta]) -> int:
-        """Atomically apply buffered WriteDeltas, advance epoch tau -> tau + 1, and invalidate T_tau (§8.2)."""
+        """Atomically apply buffered WriteDeltas, advance epoch tau -> tau + 1, and invalidate T_tau (§8.2).
+
+        All document-table and SQL-table mutations execute within a single ACID UQA transaction
+        (or nested SAVEPOINT when inside an active transaction/overlay). Any error on any delta
+        rolls back all prior mutations and leaves `epoch`, `EpochStats`, and caches unchanged.
+        """
         if not deltas:
             return self._stats.epoch
 
         affected: list[str] = []
-        for delta in deltas:
-            tbl = delta.table
-            affected.append(tbl)
-            if tbl in self._doc_tables:
-                did = int(delta.record_id)
-                if delta.op is WriteOp.DELETE:
-                    self._engine.delete_document(tbl, did)
-                elif delta.op in (WriteOp.INSERT, WriteOp.UPDATE, WriteOp.MERGE):
-                    payload = dict(delta.payload)
-                    if delta.op is WriteOp.MERGE:
-                        existing = self._engine.get_document(tbl, did)
-                        if existing is not None:
-                            merged = dict(existing)
-                            merged.update(payload)
-                            payload = merged
-                    if delta.op in (WriteOp.UPDATE, WriteOp.MERGE) and self._engine.get_document(tbl, did) is not None:
-                        self._engine.delete_document(tbl, did)
-                    self._engine.add_document(tbl, did, payload)
-                # Invalidate cached incremental DF counts on mutation so exact DF is recomputed
-                self._term_df_counts.pop(tbl, None)
-                self._stats.table_doc_counts[tbl] = self._engine.document_count(tbl)
-            elif tbl in self._sql_tables:
-                if delta.op is WriteOp.DELETE:
-                    self._engine.sql(f"DELETE FROM {tbl} WHERE id = $1", [delta.record_id])
-                elif delta.op is WriteOp.INSERT:
-                    cols = ["id", *delta.payload.keys()]
-                    placeholders = ", ".join(f"${i + 1}" for i in range(len(cols)))
-                    vals = [delta.record_id, *delta.payload.values()]
-                    self._engine.sql(
-                        f"INSERT INTO {tbl} ({', '.join(cols)}) VALUES ({placeholders})", vals
-                    )
-                elif delta.op in (WriteOp.UPDATE, WriteOp.MERGE):
-                    if not delta.payload:
-                        continue
-                    assigns = ", ".join(
-                        f"{col} = ${i + 1}" for i, col in enumerate(delta.payload.keys())
-                    )
-                    vals = [*delta.payload.values(), delta.record_id]
-                    self._engine.sql(
-                        f"UPDATE {tbl} SET {assigns} WHERE id = ${len(vals)}", vals
-                    )
-            else:
-                raise LVMExecutionError(f"COMMIT failed: unknown table {tbl!r}")
+        mutated_doc_tables: set[str] = set()
+        deleted_doc_keys: set[tuple[str, int]] = set()
+        updated_doc_keys: set[tuple[str, int]] = set()
+
+        try:
+            with self._engine_transaction():
+                for delta in deltas:
+                    tbl = delta.table
+                    affected.append(tbl)
+                    if tbl in self._doc_tables:
+                        try:
+                            did = int(delta.record_id)
+                        except (TypeError, ValueError) as exc:
+                            raise LVMExecutionError(
+                                f"COMMIT failed: document table {tbl!r} requires integer record_id, "
+                                f"got {delta.record_id!r}"
+                            ) from exc
+                        mutated_doc_tables.add(tbl)
+                        if delta.op is WriteOp.DELETE:
+                            self._engine.delete_document(tbl, did)
+                            deleted_doc_keys.add((tbl, did))
+                            updated_doc_keys.discard((tbl, did))
+                        elif delta.op in (WriteOp.INSERT, WriteOp.UPDATE, WriteOp.MERGE):
+                            payload = dict(delta.payload)
+                            existing_vecs: dict[str, list[float]] | None = None
+                            existing = (
+                                self._engine.get_document(tbl, did)
+                                if delta.op in (WriteOp.UPDATE, WriteOp.MERGE)
+                                else None
+                            )
+                            if delta.op is WriteOp.MERGE and existing is not None:
+                                merged = {k: v for k, v in existing.items() if k != "xmin"}
+                                merged.update(payload)
+                                payload = merged
+                                if (tbl, did) not in deleted_doc_keys and (tbl, did) not in updated_doc_keys:
+                                    vecs = {
+                                        vfld: list(vec)
+                                        for (t, vfld, d), vec in self._witness_vectors.items()
+                                        if t == tbl and d == did
+                                    }
+                                    if vecs:
+                                        existing_vecs = vecs
+                            if existing is not None:
+                                self._engine.delete_document(tbl, did)
+                            if existing_vecs:
+                                self._engine.add_document_with_vectors(tbl, did, payload, existing_vecs)
+                            else:
+                                self._engine.add_document(tbl, did, payload)
+                                if delta.op in (WriteOp.INSERT, WriteOp.UPDATE):
+                                    updated_doc_keys.add((tbl, did))
+                                    deleted_doc_keys.discard((tbl, did))
+                        else:
+                            raise LVMExecutionError(
+                                f"COMMIT failed: unsupported WriteOp {delta.op!r}"
+                            )
+                    elif tbl in self._sql_tables:
+                        if delta.op is WriteOp.DELETE:
+                            self._engine.sql(f"DELETE FROM {tbl} WHERE id = $1", [delta.record_id])
+                        elif delta.op is WriteOp.INSERT:
+                            cols = ["id", *delta.payload.keys()]
+                            placeholders = ", ".join(f"${i + 1}" for i in range(len(cols)))
+                            vals = [delta.record_id, *delta.payload.values()]
+                            self._engine.sql(
+                                f"INSERT INTO {tbl} ({', '.join(cols)}) VALUES ({placeholders})",
+                                vals,
+                            )
+                        elif delta.op in (WriteOp.UPDATE, WriteOp.MERGE):
+                            if not delta.payload:
+                                continue
+                            assigns = ", ".join(
+                                f"{col} = ${i + 1}" for i, col in enumerate(delta.payload.keys())
+                            )
+                            vals = [*delta.payload.values(), delta.record_id]
+                            self._engine.sql(
+                                f"UPDATE {tbl} SET {assigns} WHERE id = ${len(vals)}", vals
+                            )
+                        else:
+                            raise LVMExecutionError(
+                                f"COMMIT failed: unsupported WriteOp {delta.op!r}"
+                            )
+                    else:
+                        raise LVMExecutionError(f"COMMIT failed: unknown table {tbl!r}")
+        except LVMExecutionError:
+            raise
+        except Exception as exc:
+            raise LVMExecutionError(f"COMMIT failed: {exc}") from exc
+
+        # Engine transaction committed cleanly — now update Python-side caches & stats atomically
+        for tbl in mutated_doc_tables:
+            self._term_df_counts.pop(tbl, None)
+            self._stats.table_doc_counts[tbl] = self._engine.document_count(tbl)
+
+        affected_set = set(affected)
+        for key in [k for k in self._last_vector_scores if k[0] in affected_set]:
+            del self._last_vector_scores[key]
+
+        stale_witness = deleted_doc_keys | updated_doc_keys
+        if stale_witness:
+            for wkey in [wk for wk in self._witness_vectors if (wk[0], wk[2]) in stale_witness]:
+                del self._witness_vectors[wkey]
 
         return self._stats.advance_epoch(affected)
+
+    def apply_commit_batches(self, batches: Sequence[Sequence[WriteDelta]]) -> int:
+        """Atomically apply multiple staged commit batches in one all-or-nothing transaction."""
+        non_empty = [tuple(b) for b in batches if b]
+        if not non_empty:
+            return self._stats.epoch
+        saved = self._snapshot_python_state()
+        try:
+            with self._engine_transaction():
+                for batch in non_empty:
+                    self.apply_commit(batch)
+        except BaseException:
+            self._restore_python_state(saved)
+            raise
+        return self._stats.epoch

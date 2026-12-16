@@ -11,6 +11,7 @@ from __future__ import annotations
 import heapq
 import math
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -186,9 +187,9 @@ class AStarCompiler:
 
         stats = CompilationStats()
         start_vm = (
-            initial_vm_state.fork()
+            initial_vm_state.fork(speculative=True)
             if initial_vm_state is not None
-            else (vm.initial_state() if vm is not None else None)
+            else (vm.initial_state(speculative=True) if vm is not None else None)
         )
 
         pq: list[_HeapItem] = [
@@ -238,13 +239,19 @@ class AStarCompiler:
                 continue
 
             expansions += 1
-            transitions = self.grammar.valid_transitions(item.state, item.vm_state)
-            if not transitions:
-                stats.nodes_pruned += 1
-                continue
+            scope = (
+                vm.execution_scope(item.vm_state)
+                if (vm is not None and item.vm_state is not None)
+                else nullcontext()
+            )
+            with scope:
+                transitions = self.grammar.valid_transitions(item.state, item.vm_state)
+                if not transitions:
+                    stats.nodes_pruned += 1
+                    continue
 
-            valid_ids = [t.fragment_id for t in transitions]
-            raw = scorer(item.state, transitions, item.tie_key, item.vm_state)
+                valid_ids = [t.fragment_id for t in transitions]
+                raw = scorer(item.state, transitions, item.tie_key, item.vm_state)
             log_probs = log_softmax_masked(raw, valid_ids)
             stats.nodes_scored += len(transitions)
 
@@ -261,7 +268,7 @@ class AStarCompiler:
                 if tr.instruction is not None:
                     next_insts = (*next_insts, tr.instruction)
                     if vm is not None and next_vm is not None:
-                        next_vm = vm.step(next_vm.fork(), tr.instruction)
+                        next_vm = vm.step(next_vm.fork(speculative=True), tr.instruction)
                         stats.partial_db_steps += 1
 
                 heapq.heappush(
@@ -324,11 +331,12 @@ class GreedyCompiler:
     ) -> tuple[CompiledCandidate, CompilationStats]:
         stats = CompilationStats()
         state = self.grammar.initial_state
-        vm_state = (
-            initial_vm_state.fork()
+        start_vm = (
+            initial_vm_state.fork(speculative=True)
             if initial_vm_state is not None
-            else (vm.initial_state() if vm is not None else None)
+            else (vm.initial_state(speculative=True) if vm is not None else None)
         )
+        vm_state = start_vm.fork(speculative=True) if start_vm is not None else None
         insts: list[Instruction] = []
         history: list[str] = []
         total_score = 0.0
@@ -336,11 +344,17 @@ class GreedyCompiler:
         for _ in range(self.max_length):
             if self.grammar.is_accepting(state):
                 break
-            transitions = self.grammar.valid_transitions(state, vm_state)
-            if not transitions:
-                break
-            valid_ids = [t.fragment_id for t in transitions]
-            raw = scorer(state, transitions, tuple(history), vm_state)
+            scope = (
+                vm.execution_scope(vm_state)
+                if (vm is not None and vm_state is not None)
+                else nullcontext()
+            )
+            with scope:
+                transitions = self.grammar.valid_transitions(state, vm_state)
+                if not transitions:
+                    break
+                valid_ids = [t.fragment_id for t in transitions]
+                raw = scorer(state, transitions, tuple(history), vm_state)
             log_probs = log_softmax_masked(raw, valid_ids)
             stats.nodes_scored += len(transitions)
 
@@ -369,7 +383,7 @@ class GreedyCompiler:
                     program=Program.noop_halt(),
                     score=NEG_INF,
                     fragment_ids=("NOOP", "HALT"),
-                    final_vm_state=vm_state,
+                    final_vm_state=start_vm,
                 ),
                 stats,
             )
