@@ -109,6 +109,45 @@ Run the worked multi-hop example directly on embedded `uqa`:
 python3 examples/worked_example_uqa.py
 ```
 
+### Scoring graph paths
+
+`Instruction.score_graph("ev", "nodes", gamma=2.0)` assigns a Boolean result
+from `TRAVERSE` a gain of 2.0 per reachable node (default 1.0). It preserves
+existing evidence. This form also accepts a previously materialized relation.
+
+To score paths while traversing, provide a graph and an edge label. For example,
+given a frontier of node names in `companies`, this instruction follows two
+directed links and uses the sum of the signed edge logits along each path.
+
+```python
+Instruction.score_graph(
+    "owners", "companies", graph="kg", edge_label="OWNED_BY",
+    weight_field="llr", hops=2, mode=SemiringMode.MAX_PLUS,
+)
+```
+
+The highest-scoring path wins at each destination, including parallel edges.
+Use `DISJOINT_LSE` only for mutually exclusive paths. Each edge of the specified
+label must have a finite numeric weight when `weight_field` is set. Weighted
+paths start at the frontier score (zero for Boolean inputs). Without weights,
+a Boolean frontier receives the gain once. Zero hops scores the frontier itself.
+An optional `ceiling` caps the final scores.
+
+### Execution and storage
+
+- `eval_cached` accepts read-only programs. Use `eval` for `WRITE` or `COMMIT`.
+  Each cached decode gets an independent trie cursor. Manually supplied
+  `LOGIT` registers declare `logit_kind="count_prior"` or `"verdict"`.
+- On disk, `UQABackend(path)` reserves `__logit_vm_catalog_v1` for the schema,
+  epoch, registered fanouts and a copy of document vectors for witness lookup.
+  Legacy stores recover table names and documents. The first write creates
+  the catalog. Earlier epochs, FTS field lists and witness vectors cannot be
+  reconstructed from legacy metadata.
+- In the open-schema JSON format, setting a property to `null` targets only
+  that property. A whole-entity retraction uses `"attribute": "*", "value": null`.
+
+### Local model suites
+
 Run local **Gemma 4 + UQA 0.7.0** suites:
 
 ```bash
@@ -134,7 +173,12 @@ LVM_GGUF_PATH=/path/to/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf python3 examples/gemma
 
 ## Reproducing Public Benchmarks (`benchmarks/`)
 
-Downloaded datasets and cached artifacts are stored under gitignored `.benchmarks/`:
+Downloaded datasets and caches live under the gitignored `.benchmarks/` directory.
+HotpotQA and MuSiQue generation outputs now include a reader hash by default.
+Explicit output paths still work. Run A2 before a standalone part C with the
+same model, data and generation settings. Results from incompatible or unsigned
+checkpoints may require recomputation. For LongMemEval distillation, regenerate
+legacy CoI files with the OpenAI benchmark before supplying them as inputs.
 
 ```bash
 # Suite P1: Official HotpotQA dev_distractor_v1
