@@ -614,11 +614,12 @@ def evaluate_episode_on_live_uqa(
     policy: TransactionalWritePolicy,
     episode: MemoryEpisode,
     *,
-    reward_cfg: RewardConfig = RewardConfig(),
+    reward_cfg: RewardConfig | None = None,
     greedy: bool = True,
     rng: np.random.Generator | None = None,
 ) -> EpisodeEvalMetrics:
     """Roll out `episode` end-to-end on a live embedded `LogitVM` + `UQABackend` instance."""
+    r_cfg = reward_cfg if reward_cfg is not None else RewardConfig()
     by_turn = _index_queries_by_turn(episode)
     total_r = 0.0
     rec_h = rec_t = abs_h = abs_t = 0
@@ -633,13 +634,13 @@ def evaluate_episode_on_live_uqa(
             committed, is_invalid = store.apply_action(turn, action)
             if committed:
                 writes += 1
-                total_r -= reward_cfg.write_cost
+                total_r -= r_cfg.write_cost
             if is_invalid:
                 invalid += 1
-                total_r -= reward_cfg.invalid_op_penalty
+                total_r -= r_cfg.invalid_op_penalty
             for q in by_turn.get(t, ()):
                 pred = store.query_value(q)
-                rq, rh, rt, ah, at = _score_query(pred, q, reward_cfg)
+                rq, rh, rt, ah, at = _score_query(pred, q, r_cfg)
                 total_r += rq
                 rec_h += rh
                 rec_t += rt
@@ -667,9 +668,10 @@ def evaluate_fixed_actions_on_live_uqa(
     episode: MemoryEpisode,
     actions: Sequence[MemoryAction],
     *,
-    reward_cfg: RewardConfig = RewardConfig(),
+    reward_cfg: RewardConfig | None = None,
 ) -> EpisodeEvalMetrics:
     """Deterministically evaluate a fixed action sequence on live `LogitVM` + `UQABackend`."""
+    r_cfg = reward_cfg if reward_cfg is not None else RewardConfig()
     by_turn = _index_queries_by_turn(episode)
     total_r = 0.0
     rec_h = rec_t = abs_h = abs_t = 0
@@ -680,13 +682,13 @@ def evaluate_fixed_actions_on_live_uqa(
             committed, is_invalid = store.apply_action(turn, action)
             if committed:
                 writes += 1
-                total_r -= reward_cfg.write_cost
+                total_r -= r_cfg.write_cost
             if is_invalid:
                 invalid += 1
-                total_r -= reward_cfg.invalid_op_penalty
+                total_r -= r_cfg.invalid_op_penalty
             for q in by_turn.get(t, ()):
                 pred = store.query_value(q)
-                rq, rh, rt, ah, at = _score_query(pred, q, reward_cfg)
+                rq, rh, rt, ah, at = _score_query(pred, q, r_cfg)
                 total_r += rq
                 rec_h += rh
                 rec_t += rt
@@ -880,13 +882,13 @@ class ReinforceBaselineTrainer:
         self,
         policy: TransactionalWritePolicy,
         *,
-        cfg: MemoryRLConfig = MemoryRLConfig(),
-        reward_cfg: RewardConfig = RewardConfig(),
+        cfg: MemoryRLConfig | None = None,
+        reward_cfg: RewardConfig | None = None,
         use_live_uqa: bool = False,
     ) -> None:
         self.policy = policy
-        self.cfg = cfg
-        self.reward_cfg = reward_cfg
+        self.cfg = cfg if cfg is not None else MemoryRLConfig()
+        self.reward_cfg = reward_cfg if reward_cfg is not None else RewardConfig()
         self.use_live_uqa = bool(use_live_uqa)
 
     def train(self, episodes: Sequence[MemoryEpisode]) -> MemoryRLReport:
@@ -954,13 +956,13 @@ class GRPOTrainer:
         self,
         policy: TransactionalWritePolicy,
         *,
-        cfg: MemoryRLConfig = MemoryRLConfig(),
-        reward_cfg: RewardConfig = RewardConfig(),
+        cfg: MemoryRLConfig | None = None,
+        reward_cfg: RewardConfig | None = None,
         use_live_uqa: bool = False,
     ) -> None:
         self.policy = policy
-        self.cfg = cfg
-        self.reward_cfg = reward_cfg
+        self.cfg = cfg if cfg is not None else MemoryRLConfig()
+        self.reward_cfg = reward_cfg if reward_cfg is not None else RewardConfig()
         self.use_live_uqa = bool(use_live_uqa)
 
     def train(self, episodes: Sequence[MemoryEpisode]) -> MemoryRLReport:
@@ -1044,12 +1046,12 @@ class ForkedCounterfactualRLTrainer:
         self,
         policy: TransactionalWritePolicy,
         *,
-        cfg: MemoryRLConfig = MemoryRLConfig(),
-        reward_cfg: RewardConfig = RewardConfig(),
+        cfg: MemoryRLConfig | None = None,
+        reward_cfg: RewardConfig | None = None,
     ) -> None:
         self.policy = policy
-        self.cfg = cfg
-        self.reward_cfg = reward_cfg
+        self.cfg = cfg if cfg is not None else MemoryRLConfig()
+        self.reward_cfg = reward_cfg if reward_cfg is not None else RewardConfig()
 
     def train(self, episodes: Sequence[MemoryEpisode]) -> MemoryRLReport:
         rng = np.random.default_rng(self.cfg.seed)

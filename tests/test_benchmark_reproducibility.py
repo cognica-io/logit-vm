@@ -231,7 +231,8 @@ def test_local_judge_only_isolates_judge_models_and_honors_overwrite_checkpoints
     lme.main()
     p1 = json.loads(out_json.read_text(encoding="utf-8"))
     assert runners["JudgeA.gguf"].calls == 1
-    assert p1["judge_model_id"] == "JudgeA.gguf"
+    assert p1["judge_model_id"] == lme.gguf_model_identity("/tmp/JudgeA.gguf")
+    assert p1["judge_model_id"].startswith("JudgeA.gguf@")
     assert p1["p3_a2_generation"]["official_judge_accuracy"]["lvm_hybrid_coi_kv"]["overall_acc"] == pytest.approx(1.0)
 
     # Run 2: JudgeB on SAME --out -> MUST NOT reuse JudgeA cache! 1 call, 0%
@@ -243,7 +244,8 @@ def test_local_judge_only_isolates_judge_models_and_honors_overwrite_checkpoints
     lme.main()
     p2 = json.loads(out_json.read_text(encoding="utf-8"))
     assert runners["JudgeB.gguf"].calls == 1
-    assert p2["judge_model_id"] == "JudgeB.gguf"
+    assert p2["judge_model_id"] == lme.gguf_model_identity("/tmp/JudgeB.gguf")
+    assert p2["judge_model_id"].startswith("JudgeB.gguf@")
     assert p2["p3_a2_generation"]["official_judge_accuracy"]["lvm_hybrid_coi_kv"]["overall_acc"] == pytest.approx(0.0)
 
     # Run 3: JudgeB again WITH --overwrite-checkpoints -> MUST re-invoke judge (1 call) while keeping ckpt_a2!
@@ -265,4 +267,56 @@ def test_local_judge_only_isolates_judge_models_and_honors_overwrite_checkpoints
     lme.main()
     assert runners["JudgeB.gguf"].calls == 1
     assert ckpt_a2.exists()
+
+    # Run 4: Same GGUF basename in different directories (v1/model.gguf vs v2/model.gguf) MUST NOT collide!
+    v1_gguf = tmp_path / "v1" / "model.gguf"
+    v2_gguf = tmp_path / "v2" / "model.gguf"
+    v1_gguf.parent.mkdir(parents=True)
+    v2_gguf.parent.mkdir(parents=True)
+    v1_gguf.write_bytes(b"weights-v1")
+    v2_gguf.write_bytes(b"weights-v2-longer")
+
+    id_v1 = lme.gguf_model_identity(v1_gguf)
+    id_v2 = lme.gguf_model_identity(v2_gguf)
+    assert id_v1 != id_v2
+    assert str(tmp_path) not in id_v1 and str(tmp_path) not in id_v2
+    assert lme.judge_checkpoint_path(out_json, "a2", id_v1) != lme.judge_checkpoint_path(
+        out_json, "a2", id_v2
+    )
+
+    path_runners: dict[str, _MockJudgeRunner] = {}
+
+    def _fake_from_gguf_by_path(path: str, **_kwargs: Any) -> _MockJudgeRunner:
+        verdict = "yes" if Path(path).resolve() == v1_gguf.resolve() else "no"
+        r = _MockJudgeRunner(verdict)
+        path_runners[str(Path(path).resolve())] = r
+        return r
+
+    monkeypatch.setattr(lme.LlamaCppLVMRunner, "from_gguf", staticmethod(_fake_from_gguf_by_path))
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prog", "--judge-only", "--out", str(out_json), "--judge-gguf", str(v1_gguf), "--n-gen", "1"],
+    )
+    lme.main()
+    pv1 = json.loads(out_json.read_text(encoding="utf-8"))
+    assert path_runners[str(v1_gguf.resolve())].calls == 1
+    assert pv1["p3_a2_generation"]["official_judge_accuracy"]["lvm_hybrid_coi_kv"]["overall_acc"] == pytest.approx(1.0)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prog", "--judge-only", "--out", str(out_json), "--judge-gguf", str(v2_gguf), "--n-gen", "1"],
+    )
+    lme.main()
+    pv2 = json.loads(out_json.read_text(encoding="utf-8"))
+    assert path_runners[str(v2_gguf.resolve())].calls == 1
+    assert pv2["p3_a2_generation"]["official_judge_accuracy"]["lvm_hybrid_coi_kv"]["overall_acc"] == pytest.approx(0.0)
+    assert pv1["judge_model_id"] != pv2["judge_model_id"]
+    assert str(tmp_path) not in pv2["judge_model_id"]
+
+    # Overwriting v1/model.gguf with updated weights changes identity automatically
+    v1_gguf.write_bytes(b"weights-v1-retrained-artifact")
+    assert lme.gguf_model_identity(v1_gguf) != id_v1
 

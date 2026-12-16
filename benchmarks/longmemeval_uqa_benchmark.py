@@ -75,6 +75,7 @@ from __future__ import annotations
 import argparse
 import copy
 import gc
+import hashlib
 import json
 import math
 import os
@@ -120,10 +121,36 @@ DEFAULT_OUT_PATH = REPO_ROOT / ".benchmarks" / "longmemeval_suite_p3_results.jso
 DEFAULT_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 
+def gguf_model_identity(path: str | Path) -> str:
+    """Return a privacy-safe, path-and-artifact-unique identifier for a local GGUF file.
+
+    Combines the filename with an 8-hex SHA-256 digest of the resolved path (plus file size
+    and `mtime_ns` when present on disk), so distinct models sharing a basename (such as
+    `v1/model.gguf` vs. `v2/model.gguf` or overwritten weights) never silently share caches
+    without writing full local filesystem paths into outputs or checkpoints.
+    """
+    p = Path(path)
+    try:
+        resolved = str(p.resolve())
+    except OSError:
+        resolved = str(p)
+    sig = resolved
+    if p.exists():
+        st = p.stat()
+        sig = f"{resolved}|{st.st_size}|{st.st_mtime_ns}"
+    digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:8]
+    return f"{p.name}@{digest}"
+
+
 def slugify_model_id(model_id: str) -> str:
     """Return a filesystem-safe, model-unique slug for checkpoint and output path scoping."""
     raw = model_id.strip()
-    name = Path(raw).stem if raw.lower().endswith(".gguf") else raw
+    if "@" in raw:
+        base, suffix = raw.rsplit("@", 1)
+        base_name = Path(base).stem if base.lower().endswith(".gguf") else base
+        name = f"{base_name}_{suffix}"
+    else:
+        name = Path(raw).stem if raw.lower().endswith(".gguf") else raw
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-").lower()
     return slug or "model"
 
@@ -2494,7 +2521,7 @@ def main() -> None:
 
     gguf_path = args.gguf_path or os.environ.get("LVM_GGUF_PATH")
     resolved_model_id = (
-        Path(gguf_path).name
+        gguf_model_identity(gguf_path)
         if gguf_path
         else os.environ.get("LVM_GEMMA4_MODEL", DEFAULT_GEMMA4_MODEL_ID)
     )
@@ -2540,7 +2567,7 @@ def main() -> None:
         judge_path = args.judge_gguf or args.gguf_path
         if not judge_path:
             raise ValueError("--judge-only requires --judge-gguf or --gguf-path")
-        judge_model_id = Path(judge_path).name
+        judge_model_id = gguf_model_identity(judge_path)
         qa_model_id = payload.get("model_id")
         judge_a2_path = judge_checkpoint_path(args.out, "a2", judge_model_id)
         judge_c_path = judge_checkpoint_path(args.out, "c", judge_model_id)
@@ -2633,7 +2660,7 @@ def main() -> None:
         gguf_path = args.gguf_path or os.environ.get("LVM_GGUF_PATH")
         runner: Any
         if gguf_path:
-            model_id = Path(gguf_path).name
+            model_id = gguf_model_identity(gguf_path)
             print(f"\nLoading GGUF Gemma 4 model for Suite P3: {model_id} ...")
             # Note: llama.cpp divides n_ctx by n_seq_max=2 -> n_ctx=10240 yields 5,120 tokens/seq.
             runner = LlamaCppLVMRunner.from_gguf(gguf_path, n_ctx=10240, n_batch=2048)
@@ -2735,7 +2762,7 @@ def main() -> None:
 
         # Optional separate 26B judge pass when main model was E2B
         if args.judge_gguf and args.judge_gguf != gguf_path:
-            sep_judge_id = Path(args.judge_gguf).name
+            sep_judge_id = gguf_model_identity(args.judge_gguf)
             j_runner = LlamaCppLVMRunner.from_gguf(args.judge_gguf, n_ctx=4096, n_batch=1024)
             try:
                 if ckpt_a2.exists():

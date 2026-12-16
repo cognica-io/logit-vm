@@ -756,7 +756,7 @@ def stage4_run_distilled_qa_and_judge(
     qa_gguf: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     print("\n" + "=" * 78)
-    qa_model_id = Path(qa_gguf).name if qa_gguf else qa_model
+    qa_model_id = lme.gguf_model_identity(qa_gguf) if qa_gguf else qa_model
     print(f"[Stage 3-4] UQA Distilled Retrieval + {qa_model_id} QA (N={len(eval_items)}, 3 systems)")
     print("=" * 78)
 
@@ -1050,7 +1050,7 @@ def main() -> None:
     args = parse_args()
     t0 = time.perf_counter()
 
-    qa_model_id = Path(args.qa_gguf).name if args.qa_gguf else args.qa_model
+    qa_model_id = lme.gguf_model_identity(args.qa_gguf) if args.qa_gguf else args.qa_model
     if args.out is None:
         args.out = default_distilled_out_path(qa_model_id, args.judge_model)
 
@@ -1110,7 +1110,7 @@ def main() -> None:
     payload: dict[str, Any] = {
         "benchmark": "LongMemEval-S cleaned (Suite P3 Offline-Distilled WRITE+COMMIT Ledger)",
         "ingest_model_id": args.ingest_model,
-        "qa_model_id": Path(args.qa_gguf).name if args.qa_gguf else args.qa_model,
+        "qa_model_id": qa_model_id,
         "judge_model_id": args.judge_model,
         "seed": int(args.seed),
         "config": {
