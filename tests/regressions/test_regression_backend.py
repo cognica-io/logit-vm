@@ -1,3 +1,9 @@
+#
+# Logit Virtual Machine
+#
+# Copyright (c) 2023-2026 Cognica, Inc.
+#
+
 """UQA probes. The SQL, document tables, and disk store here are disposable."""
 
 import pytest

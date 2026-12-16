@@ -1,3 +1,9 @@
+#
+# Logit Virtual Machine
+#
+# Copyright (c) 2023-2026 Cognica, Inc.
+#
+
 """Independent regression probes for witness consistency, count fitting and gradients."""
 
 import pytest

@@ -1,3 +1,9 @@
+#
+# Logit Virtual Machine
+#
+# Copyright (c) 2023-2026 Cognica, Inc.
+#
+
 """Regression tests for model and retrieval provenance in the P1 and P2 CLIs.
 
 Only inference and document retrieval are stubbed. The CLI, aggregation, metrics,

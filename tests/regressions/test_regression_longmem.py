@@ -1,3 +1,9 @@
+#
+# Logit Virtual Machine
+#
+# Copyright (c) 2023-2026 Cognica, Inc.
+#
+
 """Offline regressions for LongMemEval. No model or network access is required."""
 
 import json
@@ -218,3 +224,64 @@ def test_local_retrieval_cache_respects_question_ids(tmp_path, monkeypatch):
         embedder.build_or_load_cache([sample])
         _, records = local.run_part_p3_a1_retrieval([sample], embedder, ret_cache_path=results)
         assert set(records) == {qid}
+
+
+def test_same_gguf_via_different_paths_reuses_runner(tmp_path, monkeypatch):
+    """Passing the same GGUF via relative and absolute paths must not reload the judge."""
+    import numpy as np
+
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"weights")
+    data = tmp_path / "dataset.json"
+    sample = _sample()
+    sample["haystack_sessions"][0][0]["has_answer"] = True
+    data.write_text(json.dumps([sample]))
+    out = tmp_path / "out.json"
+
+    loads = 0
+
+    class _RunStub(_Stub):
+        hidden_size = 8
+        num_layers = 2
+
+    def fake_from_gguf(path, **kwargs):
+        nonlocal loads
+        loads += 1
+        return _RunStub("yes")
+
+    monkeypatch.setattr(local.LlamaCppLVMRunner, "from_gguf", staticmethod(fake_from_gguf))
+    monkeypatch.setattr(
+        local.CachedDenseEmbedder,
+        "encode_batch",
+        lambda self, texts, **kw: np.ones((len(texts), 3), dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        local,
+        "run_part_p3_c_knowledge_update_commit",
+        lambda *a, **kw: ({"n_edited_questions": 0}, []),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lme",
+            "--data-path",
+            str(data),
+            "--emb-cache",
+            str(tmp_path / "emb.npz"),
+            "--ret-cache",
+            str(tmp_path / "ret.json"),
+            "--gguf-path",
+            "model.gguf",
+            "--judge-gguf",
+            str(gguf),
+            "--only-parts",
+            "p3_c",
+            "--out",
+            str(out),
+        ],
+    )
+    local.main()
+    assert loads == 1
+    payload = json.loads(out.read_text())
+    assert payload["judge_model_id"] == payload["model_id"]

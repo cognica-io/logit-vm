@@ -1,3 +1,9 @@
+#
+# Logit Virtual Machine
+#
+# Copyright (c) 2023-2026 Cognica, Inc.
+#
+
 """Behavioral regression tests for the typed VM and search compilers."""
 
 import math
@@ -261,3 +267,24 @@ def test_mixed_read_write_cannot_cache_pre_commit_evidence_as_current():
         assert db.get_witness_document("docs", 1) is None
         second, _ = vm.eval_cached("name", program)
         assert second.episode_trie.sparse_omega_at_step(slot_triggered=True) == {}
+
+
+def test_score_graph_ceiling_clamps_e_null():
+    with UQABackend() as db:
+        db.create_graph("kg", edge_labels=["LINK"])
+        db.run_cypher("kg", "CREATE (a:N {name:'A'})-[:LINK {llr: 5.0}]->(b:N {name:'B'})")
+        gamma = TypeContext(
+            graphs=db.build_type_context().graphs,
+            initial_registers={"nodes": RegisterType(RegisterClass.EV_REL, EvaluatorKind.EXACT)},
+        )
+        vm = LogitVM(db, type_context=gamma)
+        init = vm.initial_state({"nodes": LogitRelation.from_evidence({"A": 2.0}, e_null=1.5)})
+        program = Program.from_instructions(
+            [
+                I.score_graph("out", "nodes", graph="kg", edge_label="LINK", weight_field="llr", ceiling=1.0),
+                I.halt(),
+            ]
+        )
+        out = vm.eval(program, initial_state=init).registers["out"]
+        assert out.weights == {"B": 1.0}
+        assert out.e_null == 1.0

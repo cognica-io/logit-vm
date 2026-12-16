@@ -1,3 +1,9 @@
+#
+# Logit Virtual Machine
+#
+# Copyright (c) 2023-2026 Cognica, Inc.
+#
+
 """Memory regressions. Run against an in-memory UQA database without a model."""
 
 import json

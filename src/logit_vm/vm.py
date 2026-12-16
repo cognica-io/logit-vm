@@ -363,7 +363,11 @@ class LogitVM:
                     )
             ceiling = inst.params.get("ceiling")
             if ceiling is not None:
-                scored = replace(scored, weights={k: min(w, ceiling) for k, w in scored.weights.items()})
+                scored = replace(
+                    scored,
+                    weights={k: min(w, ceiling) for k, w in scored.weights.items()},
+                    e_null=min(scored.e_null, ceiling),
+                )
             state.registers[inst.dst] = scored
 
         elif op is OpCode.TRAVERSE:

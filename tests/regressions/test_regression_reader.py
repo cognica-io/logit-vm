@@ -1,3 +1,9 @@
+#
+# Logit Virtual Machine
+#
+# Copyright (c) 2023-2026 Cognica, Inc.
+#
+
 """Offline regressions for the HF processor, witness verifier and both decoder loops."""
 
 from types import SimpleNamespace

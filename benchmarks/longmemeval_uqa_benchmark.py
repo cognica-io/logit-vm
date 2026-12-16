@@ -2866,6 +2866,8 @@ def main() -> None:
         payload["model_id"] = model_id
         payload["hidden_size"] = int(runner.hidden_size)
         payload["num_layers"] = int(runner.num_layers)
+        sep_judge_id = gguf_model_identity(args.judge_gguf) if args.judge_gguf else None
+        same_gguf_judge = bool(gguf_path and (sep_judge_id is None or sep_judge_id == model_id))
         print(f"Loaded model={model_id} (hidden={runner.hidden_size}, layers={runner.num_layers})")
 
         parts = (
@@ -2910,8 +2912,8 @@ def main() -> None:
                 )
                 payload["p3_c_commit_edits"] = p3_c
 
-            # If running on 26B GGUF directly (or judge_gguf matches), score immediately!
-            if gguf_path and (args.judge_gguf is None or args.judge_gguf == gguf_path):
+            # If running on 26B GGUF directly (or judge_gguf resolves to the same weights), score immediately!
+            if same_gguf_judge:
                 if a2_recs:
                     sys_keys = list(a2_recs[0]["preds"].keys())
                     payload["p3_a2_generation"]["official_judge_accuracy"] = (
@@ -2954,9 +2956,9 @@ def main() -> None:
             if torch.backends.mps.is_available():
                 torch.mps.empty_cache()
 
-        # Optional separate 26B judge pass when main model was E2B
-        if args.judge_gguf and args.judge_gguf != gguf_path:
-            sep_judge_id = gguf_model_identity(args.judge_gguf)
+        # Optional separate 26B judge pass when main model was E2B or a different GGUF
+        if args.judge_gguf and not same_gguf_judge:
+            assert sep_judge_id is not None
             j_runner = LlamaCppLVMRunner.from_gguf(args.judge_gguf, n_ctx=4096, n_batch=1024)
             try:
                 if a2_recs:

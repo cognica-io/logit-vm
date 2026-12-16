@@ -1,3 +1,9 @@
+#
+# Logit Virtual Machine
+#
+# Copyright (c) 2023-2026 Cognica, Inc.
+#
+
 """Run regression cases against this checkout, using disposable data and no model downloads."""
 
 import os
