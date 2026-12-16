@@ -133,6 +133,14 @@ paths start at the frontier score (zero for Boolean inputs). Without weights,
 a Boolean frontier receives the gain once. Zero hops scores the frontier itself.
 An optional `ceiling` caps the final scores.
 
+For scored documents, `PROJECT`, `TRAVERSE` and `SCORE_GRAPH` track the source
+document along each winning path. If only the second-ranked document reaches
+the answer, `VERIFY_WITNESS` uses that document's ID and diagnostics. The
+original text ranking still determines its margin. When a `DISJOINT_LSE`
+result combines multiple source documents, or the new witness can no longer
+be read at the scoring epoch, the path score is preserved and the default
+verifier abstains (`pi_ans=0`, `witness_id=None`).
+
 ### Execution and storage
 
 - `eval_cached` accepts read-only programs. Use `eval` for `WRITE` or `COMMIT`.

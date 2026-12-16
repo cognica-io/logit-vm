@@ -363,8 +363,7 @@ class LogitVM:
                     )
             ceiling = inst.params.get("ceiling")
             if ceiling is not None:
-                scored = replace(
-                    scored,
+                scored = scored.with_weights(
                     weights={k: min(w, ceiling) for k, w in scored.weights.items()},
                     e_null=min(scored.e_null, ceiling),
                 )
@@ -470,7 +469,7 @@ class LogitVM:
             else:
                 # Default deterministic diagnostic verifier using DiagBundle (phi_diag)
                 diag = rel.diag
-                if len(rel) == 0:
+                if len(rel) == 0 or (diag is not None and diag.boundary_status == "missing_witness"):
                     verdict = AnswerabilityVerdict(pi_ans=0.0, omega_col=omega_col, raw_logit=-10.0)
                 elif diag is None:
                     verdict = AnswerabilityVerdict(pi_ans=1.0, omega_col=omega_col, raw_logit=10.0)

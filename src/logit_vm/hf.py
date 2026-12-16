@@ -1036,6 +1036,11 @@ class WitnessVerifier(nn.Module):
         if self.training:
             self.eval()
         if isinstance(diag, DiagBundle):
+            if diag.boundary_status == "missing_witness":
+                return AnswerabilityVerdict(
+                    pi_ans=0.0, omega_col=self.omega_col, raw_logit=-10.0,
+                    deadzone_eta=self.deadzone_eta,
+                )
             wid = diag.top_witness_id
             if h_q.ndim == 1 and u_w.ndim == 1 and h_q.device.type == "cpu" and u_w.device.type == "cpu":
                 raw_logit = self._verify_fast_1d_cpu(

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, TypeVar
@@ -25,6 +25,7 @@ from logit_vm.semiring import (
     LogitRelation,
     LVMTypeError,
     RelationKind,
+    WitnessTrace,
     combine_evaluator_kinds,
     score_rank_key,
 )
@@ -830,6 +831,7 @@ def score_relation_llr(
     idf_cov: float = 1.0,
     exact_key_hit: float = 0.0,
     is_unique_key: bool = False,
+    witness_coverage: Callable[[X], float | None] | None = None,
 ) -> tuple[LogitRelation[X], ExponentialTiltCalibration]:
     """Score a candidate relation with count-constrained LLRs + DiagBundle (§4.2).
 
@@ -970,12 +972,8 @@ def score_relation_llr(
     max_p_cond = cal.cond_posterior(ranked[0][1]) if ranked else 0.0
     sigma_eff = kappa / cal.alpha_q
     k_cliff = max(1, int(math.ceil(expected_relevant)))
-    if len(ranked) > k_cliff:
-        margin_12 = float((ranked[0][1] - ranked[k_cliff][1]) / sigma_eff)
-    elif len(ranked) >= 1:
-        margin_12 = float(ranked[0][1] / sigma_eff)
-    else:
-        margin_12 = 0.0
+    cliff = ranked[k_cliff][1] if len(ranked) > k_cliff else 0.0
+    margin_12 = float((ranked[0][1] - cliff) / sigma_eff) if ranked else 0.0
 
     diag = DiagBundle(
         idf_cov=float(idf_cov),
@@ -989,6 +987,27 @@ def score_relation_llr(
         expected_count_prior=float(expected_relevant),
     )
 
+    def lookup(key: X) -> DiagBundle | None:
+        # A later graph step can promote a different source. Its coverage and
+        # posterior belong to that document, not to the original text winner.
+        if witness_coverage is None or key not in support_scores:
+            return None
+        coverage = witness_coverage(key)
+        if coverage is None:
+            return None
+        raw = support_scores[key]
+        # A lower-ranked match cannot inherit the leader's separation or
+        # exact-key flag. Only credit its own margin above the relevance cliff.
+        margin = max(0.0, (raw - cliff) / sigma_eff)
+        return DiagBundle(
+            top_witness_id=key,
+            idf_cov=coverage,
+            margin_12=margin,
+            tail_ratio=margin,
+            max_p_cond=cal.cond_posterior(raw),
+            expected_count_prior=diag.expected_count_prior,
+        )
+
     ev_rel = LogitRelation(
         weights=combined,
         kind=RelationKind.EVIDENCE,
@@ -997,6 +1016,7 @@ def score_relation_llr(
         correlation_tag=correlation_tag or rel.correlation_tag,
         reliability=max_p_cond,
         diag=diag,
+        witnesses=WitnessTrace(diag, lookup=lookup) if witness_coverage is not None else None,
     )
     return ev_rel, cal
 
@@ -1073,6 +1093,17 @@ def score_vector_tail_llr(
         expected_count_prior=1.0,
     )
 
+    def vector_witness(key: X) -> DiagBundle | None:
+        if key not in matched:
+            return None
+        score = matched[key]
+        return DiagBundle(
+            top_witness_id=key,
+            vec_abs_z=(score - mu_b) / sd_b,
+            tail_ratio=(score - s0) / m_q,
+            max_p_cond=float(score - s0 > 1e-9),
+        )
+
     return LogitRelation(
         weights=out,
         kind=RelationKind.EVIDENCE,
@@ -1081,6 +1112,7 @@ def score_vector_tail_llr(
         correlation_tag=correlation_tag,
         reliability=reliability,
         diag=diag,
+        witnesses=WitnessTrace(diag, lookup=vector_witness),
     )
 
 

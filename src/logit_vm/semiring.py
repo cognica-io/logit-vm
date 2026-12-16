@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Generic, TypeVar
 
@@ -144,6 +144,44 @@ def score_rank_key(item: tuple[X, float]) -> tuple[float, str]:
 
 
 @dataclass(frozen=True)
+class WitnessTrace(Generic[X]):
+    """Map each result key back to a source document, across any number of hops.
+
+    An absent map means the keys are still document IDs. Keep the original
+    diagnostics even when their document temporarily loses the lead.
+    """
+
+    primary: DiagBundle
+    origins: Mapping[X, Any] | None = None
+    lookup: Callable[[Any], DiagBundle | None] | None = field(default=None, repr=False, compare=False)
+
+    def origin(self, key: X) -> Any:
+        return key if self.origins is None else self.origins.get(key)
+
+    def select(self, weights: Mapping[X, float], current: DiagBundle | None) -> DiagBundle:
+        if not weights and current is not None and current.top_witness_id is None:
+            return current
+        if weights:
+            winner = min(weights.items(), key=score_rank_key)[0]
+            source = self.origin(winner)
+            if source is not None:
+                if source == self.primary.top_witness_id:
+                    return self.primary
+                if current is not None and source == current.top_witness_id:
+                    return current
+                if self.lookup is not None:
+                    diag = self.lookup(source)
+                    if diag is not None:
+                        return diag
+        # None means unconditional approval to the default verifier. A stream
+        # with a lost or ambiguous witness must instead explicitly abstain.
+        return DiagBundle(
+            idf_cov=0.0, max_p_cond=0.0, expected_count_prior=self.primary.expected_count_prior,
+            boundary_status="missing_witness",
+        )
+
+
+@dataclass(frozen=True)
 class LogitRelation(Generic[X]):
     """Sparse typed logit-valued relation R: X -> K_log (§2.3–2.4).
 
@@ -163,6 +201,7 @@ class LogitRelation(Generic[X]):
     correlation_tag: str | None = None
     reliability: float = 1.0
     diag: DiagBundle | None = None
+    witnesses: WitnessTrace[X] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.e_null):
@@ -183,6 +222,11 @@ class LogitRelation(Generic[X]):
                 )
             cleaned[k] = fv
         object.__setattr__(self, "weights", cleaned)
+        if self.witnesses is not None:
+            diag = self.witnesses.select(cleaned, self.diag)
+            if diag is not self.diag:
+                object.__setattr__(self, "reliability", diag.max_p_cond)
+                object.__setattr__(self, "diag", diag)
 
     @classmethod
     def boolean_embedding(
@@ -245,6 +289,17 @@ class LogitRelation(Generic[X]):
         """Deterministic top-k tuples sorted by weight descending, then repr(key) ascending."""
         return sorted(self.weights.items(), key=score_rank_key)[:k]
 
+    def with_weights(
+        self, weights: Mapping[X, float], *, e_null: float | None = None
+    ) -> LogitRelation[X]:
+        """Recheck the winning witness when masking or clipping existing candidates."""
+        return replace(
+            self,
+            weights=weights,
+            e_null=self.e_null if e_null is None else e_null,
+            witnesses=_trace(self),
+        )
+
 
 # ---------------------------------------------------------------------------
 # Relational Algebra Operators over LogitRelation (§4.1–4.7)
@@ -287,14 +342,10 @@ def relation_union(
     )
 
 
-def _masked_diag(rel: LogitRelation[X], retained: Mapping[X, float] | set[X]) -> DiagBundle | None:
-    """Drop witness features when a mask removes the document they describe."""
-    diag = rel.diag
-    if diag is None or len(retained) == len(rel) or diag.top_witness_id in retained:
-        return diag
-    # Scores alone cannot recover lexical coverage or exact-key status.
-    # A missing bundle would implicitly verify every nonempty relation.
-    return DiagBundle(idf_cov=0.0, max_p_cond=0.0, expected_count_prior=diag.expected_count_prior)
+def _trace(rel: LogitRelation[X]) -> WitnessTrace[X] | None:
+    if rel.witnesses is not None:
+        return rel.witnesses
+    return WitnessTrace(rel.diag) if rel.diag is not None else None
 
 
 def relation_intersect(
@@ -320,24 +371,18 @@ def relation_intersect(
             e_null=0.0,
         )
     if left.kind is RelationKind.EVIDENCE and right.kind is RelationKind.BOOL:
-        return LogitRelation(
+        return replace(
+            left,
             weights={k: left.weights[k] for k in common},
-            kind=RelationKind.EVIDENCE,
             evaluator=ev_kind,
-            e_null=left.e_null,
-            correlation_tag=left.correlation_tag,
-            reliability=left.reliability,
-            diag=_masked_diag(left, common),
+            witnesses=_trace(left),
         )
     if left.kind is RelationKind.BOOL and right.kind is RelationKind.EVIDENCE:
-        return LogitRelation(
+        return replace(
+            right,
             weights={k: right.weights[k] for k in common},
-            kind=RelationKind.EVIDENCE,
             evaluator=ev_kind,
-            e_null=right.e_null,
-            correlation_tag=right.correlation_tag,
-            reliability=right.reliability,
-            diag=_masked_diag(right, common),
+            witnesses=_trace(right),
         )
     # EVIDENCE cap EVIDENCE: independent event/log-potential conjunction
     return LogitRelation(
@@ -346,7 +391,7 @@ def relation_intersect(
         evaluator=ev_kind,
         e_null=left.e_null + right.e_null,
         reliability=min(left.reliability, right.reliability),
-        diag=_masked_diag(left, common) or _masked_diag(right, common),
+        witnesses=_trace(left) or _trace(right),
     )
 
 
@@ -368,14 +413,9 @@ def relation_difference(
             "Evaluate S with an exact index or set allow_approximate_subtrahend=True explicitly."
         )
     out = {k: v for k, v in left.weights.items() if k not in right.weights}
-    return LogitRelation(
-        weights=out,
-        kind=left.kind,
+    return replace(
+        left, weights=out, witnesses=_trace(left),
         evaluator=combine_evaluator_kinds(left.evaluator, right.evaluator),
-        e_null=left.e_null,
-        correlation_tag=left.correlation_tag,
-        reliability=left.reliability,
-        diag=_masked_diag(left, out),
     )
 
 
@@ -385,15 +425,7 @@ def relation_filter(
 ) -> LogitRelation[X]:
     """Deterministic multiplicative mask Filter_phi(R) (§4.4)."""
     out = {k: v for k, v in rel.weights.items() if predicate(k)}
-    return LogitRelation(
-        weights=out,
-        kind=rel.kind,
-        evaluator=rel.evaluator,
-        e_null=rel.e_null,
-        correlation_tag=rel.correlation_tag,
-        reliability=rel.reliability,
-        diag=_masked_diag(rel, out),
-    )
+    return rel.with_weights(out)
 
 
 def relation_join(
@@ -439,6 +471,46 @@ def relation_join(
     )
 
 
+def _aggregate_paths(
+    rel: LogitRelation[X],
+    paths: Iterable[tuple[X, Y, float]],
+    mode: SemiringMode,
+    kind: RelationKind,
+    evaluator: EvaluatorKind,
+) -> LogitRelation[Y]:
+    """Reduce incoming paths and carry their document IDs through key changes."""
+    trace = _trace(rel)
+    buckets: dict[Y, list[float]] = {}
+    origins: dict[Y, Any] = {}
+    best: dict[Y, float] = {}
+    for src, dst, score in paths:
+        buckets.setdefault(dst, []).append(score)
+        if trace is None:
+            continue
+        origin = trace.origin(src)
+        if mode is SemiringMode.DISJOINT_LSE:
+            # A sum of independent paths from different documents has no
+            # single document whose verification features describe the sum.
+            if origins.setdefault(dst, origin) != origin:
+                origins[dst] = None
+        elif dst not in best or score > best[dst] or (
+            score == best[dst] and repr(origin) < repr(origins[dst])
+        ):
+            best[dst] = score
+            origins[dst] = origin
+
+    return LogitRelation(
+        weights={key: semiring_sum(ws, mode=mode) for key, ws in buckets.items()},
+        kind=kind,
+        evaluator=evaluator,
+        e_null=rel.e_null if kind is RelationKind.EVIDENCE else 0.0,
+        correlation_tag=rel.correlation_tag,
+        reliability=rel.reliability,
+        diag=rel.diag,
+        witnesses=WitnessTrace(trace.primary, origins, trace.lookup) if trace else None,
+    )
+
+
 def relation_project(
     rel: LogitRelation[X],
     projection: Callable[[X], Y],
@@ -449,21 +521,8 @@ def relation_project(
     if rel.kind is RelationKind.BOOL and mode is SemiringMode.DISJOINT_LSE:
         raise LVMTypeError("DISJOINT_LSE projection is invalid on BOOL relations")
 
-    buckets: dict[Y, list[float]] = {}
-    for x, w in rel.weights.items():
-        y = projection(x)
-        buckets.setdefault(y, []).append(w)
-
-    out = {y: semiring_sum(ws, mode=mode) for y, ws in buckets.items()}
-    return LogitRelation(
-        weights=out,
-        kind=rel.kind,
-        evaluator=rel.evaluator,
-        e_null=rel.e_null,
-        correlation_tag=rel.correlation_tag,
-        reliability=rel.reliability,
-        diag=rel.diag,
-    )
+    paths = ((x, projection(x), w) for x, w in rel.weights.items())
+    return _aggregate_paths(rel, paths, mode, rel.kind, rel.evaluator)
 
 
 def relation_traverse(
@@ -497,18 +556,12 @@ def relation_traverse(
 
     cur = frontier
     for _ in range(hops):
-        buckets: dict[X, list[float]] = {}
-        for u, fw in cur.weights.items():
-            for v, ew in adj.get(u, ()):
-                buckets.setdefault(v, []).append(fw + ew)
-        nxt_weights = {v: semiring_sum(ws, mode=mode) for v, ws in buckets.items()}
-        cur = LogitRelation(
-            weights=nxt_weights,
-            kind=out_kind,
-            evaluator=combine_evaluator_kinds(cur.evaluator, edges_evaluator),
-            e_null=cur.e_null if out_kind is RelationKind.EVIDENCE else 0.0,
-            correlation_tag=cur.correlation_tag,
-            reliability=cur.reliability,
-            diag=cur.diag,
+        paths = (
+            (u, v, fw + ew)
+            for u, fw in cur.weights.items()
+            for v, ew in adj.get(u, ())
+        )
+        cur = _aggregate_paths(
+            cur, paths, mode, out_kind, combine_evaluator_kinds(cur.evaluator, edges_evaluator)
         )
     return cur

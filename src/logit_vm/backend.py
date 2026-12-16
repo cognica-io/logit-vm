@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterator, Mapping, Sequence
+import weakref
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any, Protocol
@@ -362,6 +363,31 @@ class UQABackend:
             out[term] = len(hits_t)
         return out
 
+    def _witness_coverage(
+        self, table: str, field: str, query: str, count: int, candidates: Sequence[int]
+    ) -> Callable[[int], float | None]:
+        """Look up only winning documents, using the query's original IDF statistics."""
+        dfs = self._resolve_term_dfs(table, field, query, count)
+        freqs = {term: dfs.get(term, 0) for term in tokenize_lexical_terms(query)}
+        owner = weakref.ref(self)
+        epoch = self.epoch
+        speculative = self.in_speculative_overlay
+
+        def coverage(did: int) -> float | None:
+            db = owner()
+            if db is None or db._closed or db.epoch != epoch or db.in_speculative_overlay != speculative:
+                return None
+            doc = db.get_witness_document(table, did)
+            if doc is None or field not in doc:
+                return None
+            return compute_idf_coverage(query, str(doc[field]), freqs, count)
+
+        if speculative:
+            # Each speculative instruction may roll back its own overlay. Snapshot
+            # candidate coverage now so no later branch can supply the witness.
+            return {did: coverage(did) for did in candidates}.get
+        return coverage
+
     def create_sql_table(
         self,
         name: str,
@@ -514,15 +540,16 @@ class UQABackend:
         else:
             raw_scores = {}
 
-        # Compute exact weighted IDF coverage of the winning witness d* for DiagBundle
+        # Keep alternate witnesses available if projection or traversal changes the winner.
         support_hits = [(did, raw_scores[did]) for did in rel.weights if did in raw_scores]
         idf_cov = 0.0
+        coverage = None
         if support_hits and full_count > 0:
             top_did = min(support_hits, key=score_rank_key)[0]
-            witness_doc = self._engine.get_document(table, int(top_did))
-            if witness_doc is not None and field in witness_doc:
-                term_dfs = self._resolve_term_dfs(table, field, query, full_count)
-                idf_cov = compute_idf_coverage(query, str(witness_doc[field]), term_dfs, full_count)
+            coverage = self._witness_coverage(
+                table, field, query, full_count, [did for did, _ in support_hits]
+            )
+            idf_cov = coverage(top_did) or 0.0
 
         ev_rel, cal = score_relation_llr(
             rel,
@@ -537,6 +564,7 @@ class UQABackend:
             idf_cov=idf_cov,
             exact_key_hit=0.0,
             is_unique_key=is_unique_key,
+            witness_coverage=coverage,
         )
         self._stats.query_calibrations[(table, f"{field}:{query}")] = cal
         return ev_rel

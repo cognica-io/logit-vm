@@ -42,6 +42,13 @@ def test_witness_verifier_reload_invalidates_fast_path():
     assert verifier.verify(q, q, diag).raw_logit == pytest.approx(expected)
 
 
+def test_verifier_abstains_when_graph_evidence_has_no_single_witness():
+    verifier = WitnessVerifier(2, 2).eval()
+    q = torch.ones(2)
+    verdict = verifier.verify(q, q, DiagBundle(boundary_status="missing_witness"))
+    assert verdict.witness_id is None and verdict.pi_ans == 0.0
+
+
 class _ScriptedTokenizer(SimpleTokenizer):
     bos_token = ""
 
