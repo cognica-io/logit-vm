@@ -31,7 +31,6 @@ Zero modifications to ``src/logit_vm/`` and zero external HTTP dependencies.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -143,8 +142,7 @@ _NUM_WORDS = {
 
 
 def session_content_hash(turns: list[dict[str, Any]]) -> str:
-    raw = "\n".join(f"{t['role']}:{t['content']}" for t in turns)
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return lme.input_digest([(t["role"], t["content"]) for t in turns])
 
 
 def format_session_for_distillation(
@@ -255,12 +253,18 @@ def stage1_distill_unique_sessions(
             if h not in needed:
                 needed[h] = turns
 
+    signatures = {
+        h: lme.input_digest(ingest_model, _distillation_messages(format_session_for_distillation(turns)), 640)
+        for h, turns in needed.items()
+    }
     cached: dict[str, list[dict[str, str]]] = {}
     if cache_path.exists():
         for ln in cache_path.read_text(encoding="utf-8").splitlines():
             if ln.strip():
                 row = json.loads(ln)
-                cached[str(row["hash"])] = list(row["facts"])
+                h = str(row["hash"])
+                if h in signatures and row.get("input_sha256") == signatures[h]:
+                    cached[h] = list(row["facts"])
         print(f"  Loaded {len(cached):,} cached distilled sessions from {cache_path}")
 
     todo = [(h, turns) for h, turns in needed.items() if h not in cached]
@@ -272,7 +276,7 @@ def stage1_distill_unique_sessions(
 
     def _distill_one(pair: tuple[str, list[dict[str, Any]]]) -> tuple[str, list[dict[str, str]]]:
         h, turns = pair
-        stxt = format_session_for_distillation(turns, max_asst_chars=450)
+        stxt = format_session_for_distillation(turns)
         raw, _ = client.chat(
             ingest_model,
             _distillation_messages(stxt),
@@ -285,7 +289,13 @@ def stage1_distill_unique_sessions(
         with write_lock:
             cached[h] = facts
             with cache_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"hash": h, "facts": facts}) + "\n")
+                row = {
+                    "hash": h,
+                    "ingest_model_id": ingest_model,
+                    "input_sha256": signatures[h],
+                    "facts": facts,
+                }
+                fh.write(json.dumps(row) + "\n")
         return h, facts
 
     if todo:
@@ -754,6 +764,7 @@ def stage4_run_distilled_qa_and_judge(
     workers: int,
     max_tokens: int,
     qa_gguf: str | None = None,
+    ingest_model: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     print("\n" + "=" * 78)
     qa_model_id = lme.gguf_model_identity(qa_gguf) if qa_gguf else qa_model
@@ -783,7 +794,22 @@ def stage4_run_distilled_qa_and_judge(
         print(f"  Resuming from {len(done_by_qid)} checkpointed QA records in {ckpt_qa}")
 
     # Deterministically execute UQA retrieval for all un-checkpointed items on CPU first (thread-safe!)
-    todo_items = [it for it in eval_items if str(it["question_id"]) not in done_by_qid]
+    signatures: dict[str, str] = {}
+    todo_items: list[dict[str, Any]] = []
+    for it in eval_items:
+        qid = str(it["question_id"])
+        signatures[qid] = lme.input_digest(
+            it,
+            ingest_model,
+            [distilled_by_hash[session_content_hash(turns)] for turns in it["haystack_sessions"]],
+            coi_subq.get(qid, {}).get("subqueries", []),
+            coi_ret[qid]["hyb_coi_ids"][:5],
+            q_embedder.model_name,
+            fact_embedder.model_name,
+            lme.EMBEDDING_VERSION,
+        )
+        if done_by_qid.get(qid, {}).get("input_sha256") != signatures[qid]:
+            todo_items.append(it)
     prepared: list[dict[str, Any]] = []
     t_ret = time.perf_counter()
     for idx, item in enumerate(todo_items, 1):
@@ -878,6 +904,7 @@ def stage4_run_distilled_qa_and_judge(
         rec = {
             "question_id": qid,
             "qa_model_id": qa_model_id,
+            "input_sha256": signatures[qid],
             "max_tokens": int(max_tokens),
             "question_type": str(it["question_type"]),
             "is_abs": lme.is_abstention_item(it),
@@ -933,6 +960,7 @@ def stage4_run_distilled_qa_and_judge(
                     rec = {
                         "question_id": qid,
                         "qa_model_id": qa_model_id,
+                        "input_sha256": signatures[qid],
                         "max_tokens": int(max_tokens),
                         "question_type": str(it["question_type"]),
                         "is_abs": lme.is_abstention_item(it),
@@ -1063,6 +1091,24 @@ def main() -> None:
         f"QA={qa_model_id} | Judge={args.judge_model} | N={len(eval_items)} | Out={args.out}"
     )
 
+    # Validate the supplied CoI pair before incurring any session extraction charges.
+    coi_subq = json.loads(args.coi_subq_cache.read_text(encoding="utf-8"))
+    coi_ret = json.loads(args.coi_ret_cache.read_text(encoding="utf-8"))
+    for it in eval_items:
+        qid = str(it["question_id"])
+        query = coi_subq.get(qid, {})
+        compiler = query.get("compiler_model_id")
+        if (
+            not compiler
+            or query.get("input_sha256") != lme_oai.coi_query_signature(compiler, str(it["question"]))
+            or coi_ret.get(qid, {}).get("source_sha256")
+            != lme_oai.coi_source_signature(it, query, args.embed_model)
+        ):
+            raise ValueError(
+                f"CoI checkpoint provenance mismatch for {qid!r}. "
+                "Regenerate both CoI files with longmemeval_openai_benchmark.py."
+            )
+
     ckpt_qa = args.out.with_suffix(".qa_records.jsonl")
     ckpt_judge = args.out.with_suffix(".judge.jsonl")
     if args.overwrite_checkpoints:
@@ -1086,9 +1132,6 @@ def main() -> None:
     q_embedder = lme.CachedDenseEmbedder(args.embed_model, args.emb_cache)
     q_embedder.build_or_load_cache(data)
 
-    coi_subq = json.loads(args.coi_subq_cache.read_text(encoding="utf-8"))
-    coi_ret = json.loads(args.coi_ret_cache.read_text(encoding="utf-8"))
-
     meta, judge_clean = stage4_run_distilled_qa_and_judge(
         client,
         args.qa_model,
@@ -1105,6 +1148,7 @@ def main() -> None:
         workers=args.qa_workers,
         max_tokens=args.max_tokens,
         qa_gguf=args.qa_gguf,
+        ingest_model=args.ingest_model,
     )
 
     payload: dict[str, Any] = {

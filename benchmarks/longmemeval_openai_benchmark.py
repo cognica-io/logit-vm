@@ -269,6 +269,10 @@ def _parse_coi_subqueries(raw: str) -> list[str]:
     return out
 
 
+def coi_query_signature(model: str, question: str) -> str:
+    return lme.input_digest(model, lme.needs_coi_decomposition(question), _coi_prompt(question), 48)
+
+
 def stage1_compile_coi_subqueries(
     client: OpenAIChatClient,
     model: str,
@@ -282,23 +286,23 @@ def stage1_compile_coi_subqueries(
     print(f"[Stage 1] OpenAI CoI Sub-Query Compilation ({model}, N={len(eval_items)})")
     print("=" * 78)
 
+    loaded = json.loads(ckpt_path.read_text(encoding="utf-8")) if ckpt_path.exists() else {}
     cached: dict[str, dict[str, Any]] = {}
-    if ckpt_path.exists():
-        cached = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        print(f"  Loaded {len(cached)} cached CoI subquery entries from {ckpt_path}")
-
     todo: list[tuple[str, str]] = []
     for it in eval_items:
         qid = str(it["question_id"])
         q = str(it["question"])
-        if qid in cached:
+        signature = coi_query_signature(model, q)
+        if loaded.get(qid, {}).get("input_sha256") == signature:
+            cached[qid] = loaded[qid]
             continue
-        if not lme.needs_coi_decomposition(q):
-            cached[qid] = {"subqueries": [], "latency_ms": 0.0}
-        else:
+        cached[qid] = {"compiler_model_id": model, "input_sha256": signature}
+        if lme.needs_coi_decomposition(q):
             todo.append((qid, q))
+        else:
+            cached[qid].update(subqueries=[], latency_ms=0.0)
 
-    print(f"  Triggering CoI on {len(todo)} new questions (cached/skipped={len(cached)})")
+    print(f"  Triggering CoI on {len(todo)} new questions (cached/skipped={len(cached) - len(todo)})")
     t0 = time.perf_counter()
 
     def _run_one(pair: tuple[str, str]) -> tuple[str, list[str], float]:
@@ -317,7 +321,7 @@ def stage1_compile_coi_subqueries(
             futs = [pool.submit(_run_one, pair) for pair in todo]
             for done, fut in enumerate(as_completed(futs), 1):
                 qid, sqs, lat_ms = fut.result()
-                cached[qid] = {"subqueries": sqs, "latency_ms": lat_ms}
+                cached[qid].update(subqueries=sqs, latency_ms=lat_ms)
                 if done % 50 == 0 or done == len(todo):
                     print(f"  [CoI {done:3d}/{len(todo)}] ({time.perf_counter() - t0:.1f}s)")
 
@@ -391,6 +395,15 @@ def _execute_uqa_coi_for_subqueries(
         db.close()
 
 
+def coi_source_signature(
+    item: dict[str, Any], query: dict[str, Any], embed_model: str
+) -> str:
+    """Source inputs shared by the CoI producer and the distilled benchmark."""
+    return lme.input_digest(
+        item, query.get("input_sha256"), query["subqueries"], embed_model, lme.EMBEDDING_VERSION
+    )
+
+
 def stage2_deterministic_uqa_coi_retrieval(
     eval_items: list[dict[str, Any]],
     cached_ret: dict[str, Any],
@@ -404,18 +417,26 @@ def stage2_deterministic_uqa_coi_retrieval(
     print(f"[Stage 2] Deterministic UQA 0.7.0 LogitVM CoI Retrieval (N={len(eval_items)})")
     print("=" * 78)
 
-    if ckpt_path.exists():
-        loaded = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        if len(loaded) >= len(eval_items):
-            print(f"  Loaded cached UQA CoI retrieval ({len(loaded)} items) from {ckpt_path}")
-            return loaded
+    loaded = json.loads(ckpt_path.read_text(encoding="utf-8")) if ckpt_path.exists() else {}
+    out: dict[str, dict[str, Any]] = {}
+    todo: list[dict[str, Any]] = []
+    for item in eval_items:
+        qid = str(item["question_id"])
+        source = coi_source_signature(item, coi_subq[qid], embedder.model_name)
+        signature = lme.input_digest(source, cached_ret[qid]["text_top12_ex"], cached_ret[qid]["hyb_top12_ex"])
+        if loaded.get(qid, {}).get("input_sha256") == signature:
+            out[qid] = loaded[qid]
+        else:
+            out[qid] = {"source_sha256": source, "input_sha256": signature}
+            todo.append(item)
+    print(f"  Loaded {len(out) - len(todo)} matching CoI retrieval entries from {ckpt_path}")
 
     t0 = time.perf_counter()
     # Batch pre-encode all unique CoI sub-queries once for fast deterministic vector scoring
     uniq_sqs = sorted(
         {
             sq
-            for it in eval_items
+            for it in todo
             for sq in coi_subq[str(it["question_id"])]["subqueries"]
             if sq not in embedder.q_index and sq not in embedder._live_q_cache
         }
@@ -427,8 +448,7 @@ def stage2_deterministic_uqa_coi_retrieval(
             embedder._live_q_cache[sq] = v
         embedder.unload_model()
 
-    out: dict[str, dict[str, Any]] = {}
-    for idx, item in enumerate(eval_items, 1):
+    for idx, item in enumerate(todo, 1):
         qid = str(item["question_id"])
         rc = cached_ret[qid]
         sqs = list(coi_subq[qid]["subqueries"])
@@ -456,6 +476,7 @@ def stage2_deterministic_uqa_coi_retrieval(
         )
         golds_ex = {int(ex["doc_id"]) for ex in exchanges if ex["has_ans"]}
         out[qid] = {
+            **out[qid],
             "subqueries": sqs,
             "txt_coi_ids": txt_ids,
             "hyb_ids": hyb_ids,
@@ -466,8 +487,8 @@ def stage2_deterministic_uqa_coi_retrieval(
             "ex_r8_hyb": lme.recall_at_k(hyb_ids, golds_ex, 8) if golds_ex else None,
             "ex_r8_hyb_coi": lme.recall_at_k(hyb_coi_ids, golds_ex, 8) if golds_ex else None,
         }
-        if idx % 100 == 0 or idx == len(eval_items):
-            print(f"  [UQA CoI {idx:3d}/{len(eval_items)}] ({time.perf_counter() - t0:.1f}s)")
+        if idx % 100 == 0 or idx == len(todo):
+            print(f"  [UQA CoI {idx:3d}/{len(todo)}] ({time.perf_counter() - t0:.1f}s)")
 
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
     ckpt_path.write_text(json.dumps(out), encoding="utf-8")
@@ -515,7 +536,15 @@ def stage3_generate_qa_answers(
     if done_by_qid:
         print(f"  Resuming from {len(done_by_qid)} checkpointed questions in {ckpt_path}")
 
-    todo_items = [it for it in eval_items if str(it["question_id"]) not in done_by_qid]
+    signatures: dict[str, str] = {}
+    todo_items: list[dict[str, Any]] = []
+    for it in eval_items:
+        qid = str(it["question_id"])
+        # Timings vary even for identical retrieval outputs and do not affect prompts.
+        retrieval = {k: v for k, v in coi_ret[qid].items() if not k.endswith("_ms")}
+        signatures[qid] = lme.input_digest(it, cached_ret[qid]["bm25_top6_sids"], retrieval)
+        if done_by_qid.get(qid, {}).get("input_sha256") != signatures[qid]:
+            todo_items.append(it)
     t0 = time.perf_counter()
     write_lock = threading.Lock()
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -596,6 +625,7 @@ def stage3_generate_qa_answers(
         rec: dict[str, Any] = {
             "question_id": qid,
             "qa_model_id": model,
+            "input_sha256": signatures[qid],
             "max_tokens": int(max_tokens),
             "question_type": qt,
             "is_abs": is_abs,
@@ -689,6 +719,8 @@ def stage3_generate_qa_answers(
     }
     summary = {
         "n_questions": len(records),
+        "question_ids": [r["question_id"] for r in records],
+        "qa_inputs_sha256": lme.qa_inputs_digest(records),
         "n_answerable": len(ans_recs),
         "n_abs": len(records) - len(ans_recs),
         "coi_exchange_recall_at_8": coi_ex_r8,
@@ -712,47 +744,21 @@ def stage4_official_openai_judge(
     print(f"[Stage 4] Official LongMemEval Judge ({judge_model}, {len(records)}q x {len(system_keys)} sys)")
     print("=" * 78)
 
-    loaded_judge = lme.load_verified_jsonl_checkpoint(
-        judge_ckpt_path,
-        expected_metadata={
-            "judge_model_id": judge_model,
-            "qa_model_id": expected_qa_model_id,
-        },
-        key_fn=lambda row: (str(row["question_id"]), str(row["system"])),
+    signatures, prompts, cache = lme.prepare_judge_prompts(
+        records,
+        system_keys,
+        backend="openai-greedy-10",
+        judge_model_id=judge_model,
+        qa_model_id=expected_qa_model_id,
+        checkpoint=judge_ckpt_path,
     )
-    cache: dict[tuple[str, str], bool] = {k: bool(v["correct"]) for k, v in loaded_judge.items()}
-    if cache:
-        print(f"  Loaded {len(cache)} cached judge verdicts from {judge_ckpt_path}")
-
-    # Deduplicate unique (qid, hypothesis_text) pairs to avoid duplicate API calls
-    resp_verdict: dict[tuple[str, str], bool] = {}
-    for r in records:
-        qid = str(r["question_id"])
-        for sk in system_keys:
-            if (qid, sk) in cache:
-                resp_verdict[(qid, str(r["preds"][sk]))] = cache[(qid, sk)]
-
-    unique_jobs: dict[tuple[str, str], tuple[str, str, str, bool]] = {}
-    for r in records:
-        qid = str(r["question_id"])
-        qt = str(r["question_type"])
-        is_abs = bool(r["is_abs"])
-        q = str(r["question"])
-        gold = str(r["gold_answer"])
-        for sk in system_keys:
-            if (qid, sk) in cache:
-                continue
-            hyp = str(r["preds"][sk])
-            if (qid, hyp) not in resp_verdict and (qid, hyp) not in unique_jobs:
-                unique_jobs[(qid, hyp)] = (qt, q, gold, is_abs)
+    resp_verdict = {signatures[key]: value for key, value in cache.items()}
+    unique_jobs = {key: prompt for key, prompt in prompts.items() if key not in resp_verdict}
 
     print(f"  Submitting {len(unique_jobs)} unique judge prompts across {workers} workers...")
     t0 = time.perf_counter()
 
-    def _judge_one(key: tuple[str, str], meta: tuple[str, str, str, bool]) -> tuple[tuple[str, str], bool]:
-        _, hyp = key
-        qt, q, gold, is_abs = meta
-        prompt = lme.official_longmemeval_judge_prompt(qt, q, gold, hyp, abstention=is_abs)
+    def _judge_one(key: str, prompt: str) -> tuple[str, bool]:
         txt, _ = client.chat(
             judge_model,
             [{"role": "user", "content": prompt}],
@@ -779,12 +785,14 @@ def stage4_official_openai_judge(
             for sk in system_keys:
                 if (qid, sk) in cache:
                     continue
-                v = resp_verdict[(qid, str(r["preds"][sk]))]
+                signature = signatures[(qid, sk)]
+                v = resp_verdict[signature]
                 cache[(qid, sk)] = v
                 verdict_row: dict[str, Any] = {
                     "question_id": qid,
                     "system": sk,
                     "correct": v,
+                    "prompt_sha256": signature,
                     "judge_model_id": judge_model,
                 }
                 if expected_qa_model_id is not None:
@@ -851,7 +859,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--overwrite-checkpoints",
         action="store_true",
-        help="Remove existing QA and judge checkpoints at --out before running",
+        help="Remove existing CoI, QA and judge checkpoints at --out before running",
     )
     return p.parse_args()
 
@@ -883,7 +891,7 @@ def main() -> None:
     ckpt_judge = args.out.with_suffix(".judge_a2.jsonl")
     hyp_dir = args.out.with_suffix(".hypotheses")
     if args.overwrite_checkpoints:
-        for p_rm in (ckpt_a2, ckpt_judge):
+        for p_rm in (ckpt_coi, ckpt_ret, ckpt_a2, ckpt_judge):
             if p_rm.exists():
                 p_rm.unlink()
 
@@ -918,6 +926,7 @@ def main() -> None:
 
     payload: dict[str, Any] = {
         "benchmark": "LongMemEval-S cleaned (Suite P3 Frontier OpenAI)",
+        "run_sha256": lme.input_digest(lme.EMBEDDING_VERSION, args.embed_model, args.seed, *data),
         "model_id": args.model,
         "judge_model_id": args.judge_model,
         "seed": int(args.seed),

@@ -167,6 +167,15 @@ def judge_checkpoint_path(out_path: Path, part: str, judge_model_id: str | None 
     return out_path.with_suffix(f".judge_{part}.jsonl")
 
 
+def input_digest(*parts: Any) -> str:
+    """Hash ordered JSON inputs one at a time to avoid a second copy of the full corpus."""
+    h = hashlib.sha256()
+    for part in parts:
+        h.update(json.dumps(part, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode())
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 def load_verified_jsonl_checkpoint(
     ckpt_path: Path,
     *,
@@ -199,6 +208,8 @@ def load_verified_jsonl_checkpoint(
         rec_key = key_fn(rec) if key_fn is not None else str(rec["question_id"])
         out[rec_key] = rec
     return out
+
+
 OFFICIAL_LONGMEMEVAL_URL = (
     "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/"
     "longmemeval_s_cleaned.json"
@@ -541,6 +552,10 @@ def extract_user_memory(
     return sessions, exchanges
 
 
+# Increment when turn formatting, pooling or truncation changes.
+EMBEDDING_VERSION = 1
+
+
 class CachedDenseEmbedder:
     """Fast local HF bi-encoder with persistent float16 disk cache for LongMemEval-S."""
 
@@ -619,9 +634,10 @@ class CachedDenseEmbedder:
 
     def build_or_load_cache(self, data: list[dict[str, Any]]) -> None:
         meta_path = self.cache_path.with_suffix(".meta.json")
+        signature = input_digest(EMBEDDING_VERSION, self.model_name, *data)
         if self.cache_path.exists() and meta_path.exists():
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if meta.get("model_name") == self.model_name and meta.get("n_questions") == len(data):
+            if meta.get("input_sha256") == signature:
                 t0 = time.perf_counter()
                 npz = np.load(self.cache_path)
                 self.u_vecs = npz["u_vecs"].astype(np.float32)
@@ -687,6 +703,7 @@ class CachedDenseEmbedder:
                 {
                     "model_name": self.model_name,
                     "n_questions": len(data),
+                    "input_sha256": signature,
                     "u_list": u_list,
                     "a_list": a_list,
                     "q_list": q_list,
@@ -844,9 +861,16 @@ def run_part_p3_a1_retrieval(
     print(f"[P3-A1] Full LongMemEval-S Retrieval & SCORE_VECTOR Ablation (N={len(data)}, 0 LLM calls)")
     print("=" * 78)
 
+    signature = {
+        "n": len(data),
+        "embed_model": embedder.model_name,
+        "input_sha256": input_digest(EMBEDDING_VERSION, *data),
+    }
     if ret_cache_path is not None and ret_cache_path.exists():
         raw = json.loads(ret_cache_path.read_text(encoding="utf-8"))
-        if raw.get("sig") == {"n": len(data), "embed_model": embedder.model_name}:
+        if raw.get("sig") == signature and set(raw.get("cached_ret", {})) == {
+            str(item["question_id"]) for item in data
+        }:
             print(f"  [P3-A1] Loaded exact retrieval cache from {ret_cache_path}")
             return raw["summary"], raw["cached_ret"]
 
@@ -1059,7 +1083,7 @@ def run_part_p3_a1_retrieval(
         ret_cache_path.write_text(
             json.dumps(
                 {
-                    "sig": {"n": len(data), "embed_model": embedder.model_name},
+                    "sig": signature,
                     "summary": summary,
                     "cached_ret": cached_ret,
                 }
@@ -1527,6 +1551,7 @@ def train_and_evaluate_p3_b_verifiers(
     embedder: CachedDenseEmbedder,
     *,
     llm_cache_path: Path | None = None,
+    model_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, WitnessVerifier], dict[str, torch.Tensor]]:
     """Train & evaluate zero-leakage VERIFY_WITNESS for BOTH `SCORE_VECTOR=OFF` and `ON`."""
     print("\n" + "=" * 78)
@@ -1542,10 +1567,11 @@ def train_and_evaluate_p3_b_verifiers(
     tap_layers: tuple[int, int] = (int(tap_pair[0]), int(tap_pair[-1]))
 
     llm_cache: dict[str, torch.Tensor] = {}
+    llm_signature = input_digest(model_id, tap_layers)
     if llm_cache_path is not None and llm_cache_path.exists():
         loaded = torch.load(llm_cache_path, map_location="cpu", weights_only=True)
-        if isinstance(loaded, dict):
-            llm_cache = {str(k): v for k, v in loaded.items()}
+        if isinstance(loaded, dict) and loaded.get("input_sha256") == llm_signature:
+            llm_cache = loaded["vectors"]
 
     results: dict[str, Any] = {}
     verifiers: dict[str, WitnessVerifier] = {}
@@ -1715,7 +1741,7 @@ def train_and_evaluate_p3_b_verifiers(
 
     if llm_cache_path is not None:
         llm_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(llm_cache, llm_cache_path)
+        torch.save({"input_sha256": llm_signature, "vectors": llm_cache}, llm_cache_path)
 
     return results, verifiers, llm_cache
 
@@ -1723,6 +1749,27 @@ def train_and_evaluate_p3_b_verifiers(
 # ---------------------------------------------------------------------------
 # P3-A2: Live End-to-End Gemma 4 Conversational QA (`SCORE_VECTOR` OFF vs ON)
 # ---------------------------------------------------------------------------
+
+
+def _verifier_digest(verifiers: dict[str, WitnessVerifier]) -> str:
+    """Calibration scalars are plain attributes and therefore absent from state_dict."""
+    return input_digest({
+        mode: {
+            "weights": {
+                name: hashlib.sha256(tensor.detach().cpu().numpy().tobytes()).hexdigest()
+                for name, tensor in verifier.state_dict().items()
+            },
+            "temperature": verifier.temperature,
+            "bias": verifier.bias,
+            "omega_col": verifier.omega_col,
+            "deadzone_eta": verifier.deadzone_eta,
+        }
+        for mode, verifier in verifiers.items()
+    })
+
+
+def qa_inputs_digest(records: list[dict[str, Any]]) -> str:
+    return input_digest([(r["question_id"], r["input_sha256"], r.get("max_tokens")) for r in records])
 
 
 def run_part_p3_a2_generation(
@@ -1757,9 +1804,13 @@ def run_part_p3_a2_generation(
     records: list[dict[str, Any]] = []
     t_start = time.perf_counter()
 
+    verifier_digest = _verifier_digest(verifiers)
     for _idx, item in enumerate(eval_items):
         qid = str(item["question_id"])
-        if qid in done_by_qid:
+        signature = input_digest(
+            item, embedder.model_name, EMBEDDING_VERSION, cached_ret[qid], tap_layers, verifier_digest
+        )
+        if done_by_qid.get(qid, {}).get("input_sha256") == signature:
             records.append(done_by_qid[qid])
             continue
 
@@ -1840,6 +1891,7 @@ def run_part_p3_a2_generation(
         golds_ex_set = {int(ex["doc_id"]) for ex in exchanges if ex["has_ans"]}
         rec_entry: dict[str, Any] = {
             "question_id": qid,
+            "input_sha256": signature,
             "question_type": qt,
             "is_abs": is_abs,
             "question_date": q_date,
@@ -1963,6 +2015,8 @@ def run_part_p3_a2_generation(
     # Aggregate deterministic metrics (Token-F1 & CoI Exchange Recall@8)
     summary: dict[str, Any] = {
         "n_questions": len(records),
+        "question_ids": [r["question_id"] for r in records],
+        "qa_inputs_sha256": qa_inputs_digest(records),
         "n_answerable": sum(1 for r in records if not r["is_abs"]),
         "n_abs": sum(1 for r in records if r["is_abs"]),
         "kv_cache_reuse_bench": kv_reuse,
@@ -2015,6 +2069,8 @@ def run_part_p3_c_knowledge_update_commit(
     ku_items = [d for d in data if str(d["question_type"]) == "knowledge-update" and not is_abstention_item(d)]
     selected: list[tuple[dict[str, Any], str]] = []
     for item in ku_items:
+        if len(selected) >= n_commit:
+            break
         smap = {
             str(sid): parse_lme_datetime(str(dt))
             for sid, dt in zip(item["haystack_session_ids"], item["haystack_dates"], strict=True)
@@ -2023,8 +2079,6 @@ def run_part_p3_c_knowledge_update_commit(
         ans_sids.sort(key=lambda s: smap[s])
         if len(ans_sids) >= 2 and smap[ans_sids[-1]] > smap[ans_sids[0]]:
             selected.append((item, ans_sids[-1]))
-        if len(selected) >= n_commit:
-            break
 
     done_by_qid: dict[str, dict[str, Any]] = (
         load_verified_jsonl_checkpoint(ckpt_path, expected_metadata={"model_id": model_id})
@@ -2040,7 +2094,8 @@ def run_part_p3_c_knowledge_update_commit(
 
     for idx, (item, newest_sid) in enumerate(selected):
         qid = str(item["question_id"])
-        if qid in done_by_qid:
+        signature = input_digest(item, embedder.model_name, EMBEDDING_VERSION, newest_sid)
+        if done_by_qid.get(qid, {}).get("input_sha256") == signature:
             records.append(done_by_qid[qid])
             if done_by_qid[qid].get("epoch_invalidated"):
                 invalidations += 1
@@ -2209,6 +2264,7 @@ def run_part_p3_c_knowledge_update_commit(
 
         rec: dict[str, Any] = {
             "question_id": qid,
+            "input_sha256": signature,
             "question_type": "knowledge-update",
             "is_abs": False,
             "question": q,
@@ -2271,6 +2327,8 @@ def run_part_p3_c_knowledge_update_commit(
     )
     summary = {
         "n_edited_questions": len(records),
+        "question_ids": [r["question_id"] for r in records],
+        "qa_inputs_sha256": qa_inputs_digest(records),
         "n_trie_target_injected": int(n_trie_injected),
         "epoch_invalidations": int(invalidations),
         "new_session_recall_vec_off": float(np.mean([r["new_sess_recalled_off"] for r in records])),
@@ -2362,6 +2420,49 @@ def official_longmemeval_judge_prompt(
     return tmpl.format(question, answer, response)
 
 
+def prepare_judge_prompts(
+    records: list[dict[str, Any]],
+    system_keys: list[str],
+    *,
+    backend: str,
+    judge_model_id: str | None,
+    qa_model_id: str | None,
+    checkpoint: Path,
+) -> tuple[dict[tuple[str, str], str], dict[str, str], dict[tuple[str, str], bool]]:
+    """Bind verdicts to the rendered prompt before deduplicating across systems."""
+    loaded = load_verified_jsonl_checkpoint(
+        checkpoint,
+        expected_metadata={"judge_model_id": judge_model_id, "qa_model_id": qa_model_id},
+        key_fn=lambda row: (str(row["question_id"]), str(row["system"])),
+    )
+    signatures: dict[tuple[str, str], str] = {}
+    prompts: dict[str, str] = {}
+    cache: dict[tuple[str, str], bool] = {}
+    for r in records:
+        qid = str(r["question_id"])
+        qt = str(r["question_type"])
+        source_model = r.get("qa_model_id", r.get("model_id", qa_model_id))
+        if qa_model_id is not None and source_model != qa_model_id:
+            raise ValueError(f"Checkpoint provenance mismatch for {qid!r}: expected QA model {qa_model_id!r}")
+        for sk in system_keys:
+            prompt = official_longmemeval_judge_prompt(
+                qt,
+                str(r["question"]),
+                str(r["gold_answer"]),
+                str(r["preds"][sk]),
+                abstention=bool(r["is_abs"]),
+            )
+            signature = input_digest(backend, judge_model_id, source_model, qid, qt, prompt)
+            key = (qid, sk)
+            signatures[key] = signature
+            prompts[signature] = prompt
+            if key in loaded and loaded[key].get("prompt_sha256") == signature:
+                cache[key] = bool(loaded[key]["correct"])
+    if cache:
+        print(f"  Loaded {len(cache)} matching judge verdicts from {checkpoint}")
+    return signatures, prompts, cache
+
+
 def judge_records_with_official_prompts(
     judge_runner: Any,
     records: list[dict[str, Any]],
@@ -2389,25 +2490,15 @@ def judge_records_with_official_prompts(
     if overwrite_checkpoint and judge_ckpt_path.exists():
         judge_ckpt_path.unlink()
 
-    loaded = load_verified_jsonl_checkpoint(
-        judge_ckpt_path,
-        expected_metadata={
-            "judge_model_id": resolved_judge_id,
-            "qa_model_id": expected_qa_model_id,
-        },
-        key_fn=lambda row: (str(row["question_id"]), str(row["system"])),
+    signatures, prompts, cache = prepare_judge_prompts(
+        records,
+        system_keys,
+        backend="local-greedy-6",
+        judge_model_id=resolved_judge_id,
+        qa_model_id=expected_qa_model_id,
+        checkpoint=judge_ckpt_path,
     )
-    cache: dict[tuple[str, str], bool] = {k: bool(v["correct"]) for k, v in loaded.items()}
-    if cache:
-        print(f"  Loaded {len(cache)} cached judge labels from {judge_ckpt_path}")
-
-    # Deduplicate identical responses for the same question to avoid redundant judge calls!
-    resp_cache: dict[tuple[str, str], bool] = {}
-    for r in records:
-        qid = str(r["question_id"])
-        for sk in system_keys:
-            if (qid, sk) in cache:
-                resp_cache[(qid, str(r["preds"][sk]))] = cache[(qid, sk)]
+    resp_cache = {signatures[key]: value for key, value in cache.items()}
 
     t0 = time.perf_counter()
     new_calls = 0
@@ -2415,31 +2506,28 @@ def judge_records_with_official_prompts(
     with judge_ckpt_path.open("a", encoding="utf-8") as fh:
         for idx, r in enumerate(records):
             qid = str(r["question_id"])
-            qt = str(r["question_type"])
-            is_abs = bool(r["is_abs"])
-            q = str(r["question"])
-            gold = str(r["gold_answer"])
             for sk in system_keys:
                 if (qid, sk) in cache:
                     continue
-                hyp = str(r["preds"][sk])
-                if (qid, hyp) in resp_cache:
-                    verdict = resp_cache[(qid, hyp)]
+                signature = signatures[(qid, sk)]
+                if signature in resp_cache:
+                    verdict = resp_cache[signature]
                 else:
-                    prompt = official_longmemeval_judge_prompt(qt, q, gold, hyp, abstention=is_abs)
+                    prompt = prompts[signature]
                     tr = judge_runner.generate_with_episode(
                         [{"role": "user", "content": prompt}],
                         episode=None,
                         max_new_tokens=6,
                     )
                     verdict = "yes" in tr.generated_text.strip().lower()
-                    resp_cache[(qid, hyp)] = verdict
+                    resp_cache[signature] = verdict
                     new_calls += 1
                 cache[(qid, sk)] = verdict
                 verdict_row: dict[str, Any] = {
                     "question_id": qid,
                     "system": sk,
                     "correct": verdict,
+                    "prompt_sha256": signature,
                 }
                 if resolved_judge_id is not None:
                     verdict_row["judge_model_id"] = resolved_judge_id
@@ -2483,6 +2571,67 @@ def judge_records_with_official_prompts(
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
+
+
+def _clear_judge_scores(payload: dict[str, Any]) -> None:
+    """Avoid attributing a previous judge's verdicts to a different judge."""
+    for part in ("p3_a2_generation", "p3_c_commit_edits"):
+        if part in payload:
+            payload[part].pop("official_judge_accuracy", None)
+            payload[part].pop("judged_question_ids", None)
+
+
+def _load_judge_source(
+    path: Path,
+    qa_model_id: str,
+    summary: dict[str, Any] | None,
+    count_key: str,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Select the saved run in generation order, ignoring extra rows from larger runs."""
+    if summary is None:
+        return []
+    if not path.exists():
+        if summary.get(count_key):
+            raise FileNotFoundError(f"Missing QA records for saved results: {path}")
+        return []
+    rows: dict[str, dict[str, Any]] = {}
+    # Older local checkpoints predate model tags and saved question IDs. Allow
+    # these only as a wholly untagged set paired with a legacy results file.
+    tagged = False
+    untagged = False
+    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        tags = [rec[k] for k in ("model_id", "qa_model_id") if k in rec]
+        if tags:
+            tagged = True
+            if any(tag != qa_model_id for tag in tags):
+                raise ValueError(
+                    f"Checkpoint provenance mismatch in {path} (line {line_no}): "
+                    f"expected QA model {qa_model_id!r}, found {tags!r}"
+                )
+        else:
+            untagged = True
+        rows[str(rec["question_id"])] = rec
+    if untagged and (tagged or "question_ids" in summary):
+        raise ValueError(f"Checkpoint provenance mismatch in {path}: missing QA model ID")
+
+    ids = [str(qid) for qid in summary.get("question_ids", rows)]
+    count = int(summary.get(count_key, len(ids)))
+    if count > len(ids) or ("question_ids" in summary and count != len(ids)):
+        raise ValueError(f"{path} does not match the saved {count_key}={count}")
+    ids = ids[:count]
+    if len(set(ids)) != len(ids) or not set(ids).issubset(rows):
+        raise ValueError(f"{path} does not cover the saved question IDs")
+    selected = [rows[qid] for qid in ids]
+    if "qa_inputs_sha256" in summary and (
+        any("input_sha256" not in row for row in selected)
+        or qa_inputs_digest(selected) != summary["qa_inputs_sha256"]
+    ):
+        raise ValueError(f"Checkpoint provenance mismatch in {path}: QA inputs changed")
+    return selected[: max(0, limit)]
 
 
 def parse_args() -> argparse.Namespace:
@@ -2538,6 +2687,9 @@ def main() -> None:
     data = ensure_longmemeval_data(args.data_path, allow_download=args.download)
     ordered, splits = build_nested_evaluation_order(data, seed=args.seed)
     eval_items = ordered[: min(args.n_gen, len(ordered))]
+    # The judge may request a smaller subset. Preserve sample limits separately
+    # in config while checking the corpus, evaluation order and encoder here.
+    run_signature = input_digest(EMBEDDING_VERSION, args.embed_model, args.seed, *data)
 
     print(
         f"Loaded LongMemEval-S ({len(data)}q: {sum(not is_abstention_item(d) for d in data)} ans + "
@@ -2569,6 +2721,36 @@ def main() -> None:
             raise ValueError("--judge-only requires --judge-gguf or --gguf-path")
         judge_model_id = gguf_model_identity(judge_path)
         qa_model_id = payload.get("model_id")
+        if not qa_model_id:
+            raise ValueError(f"Missing source QA model_id in {args.out}")
+        # Only legacy model-only result files lack a list of completed parts.
+        # A checkpoint beside a newer partial result may belong to a prior run.
+        if "run_sha256" in payload and payload["run_sha256"] != run_signature:
+            raise ValueError(
+                f"Checkpoint provenance mismatch in {args.out}: dataset, seed or embedding model changed"
+            )
+        legacy = not any(
+            key in payload
+            for key in ("run_sha256", "config", "p3_a2_generation", "p3_c_commit_edits", "p3_b_abstention")
+        )
+        # Validate both inputs before removing verdicts or starting the judge.
+        saved_a2 = _load_judge_source(
+            ckpt_a2,
+            qa_model_id,
+            payload.get("p3_a2_generation", {} if legacy else None),
+            "n_questions",
+            args.n_gen,
+        )
+        saved_c = _load_judge_source(
+            ckpt_c,
+            qa_model_id,
+            payload.get("p3_c_commit_edits", {} if legacy else None),
+            "n_edited_questions",
+            args.n_commit,
+        )
+        if not saved_a2 and not saved_c:
+            raise ValueError(f"No QA records selected for judging at {args.out}")
+        _clear_judge_scores(payload)
         judge_a2_path = judge_checkpoint_path(args.out, "a2", judge_model_id)
         judge_c_path = judge_checkpoint_path(args.out, "c", judge_model_id)
         if args.overwrite_checkpoints:
@@ -2583,14 +2765,15 @@ def main() -> None:
         print(f"Loading deterministic local judge: {judge_model_id} ...")
         j_runner = LlamaCppLVMRunner.from_gguf(judge_path, n_ctx=4096, n_batch=1024)
         try:
-            if ckpt_a2.exists():
-                a2_recs = [json.loads(ln) for ln in ckpt_a2.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                a2_recs = a2_recs[: args.n_gen]
-                sys_keys = list(a2_recs[0]["preds"].keys())
+            if saved_a2:
+                payload.setdefault("p3_a2_generation", {})["judged_question_ids"] = [
+                    r["question_id"] for r in saved_a2
+                ]
+                sys_keys = list(saved_a2[0]["preds"].keys())
                 payload.setdefault("p3_a2_generation", {})["official_judge_accuracy"] = (
                     judge_records_with_official_prompts(
                         j_runner,
-                        a2_recs,
+                        saved_a2,
                         sys_keys,
                         judge_ckpt_path=judge_a2_path,
                         label_prefix="P3-A2",
@@ -2599,8 +2782,10 @@ def main() -> None:
                         overwrite_checkpoint=args.overwrite_checkpoints,
                     )
                 )
-            if ckpt_c.exists():
-                c_recs = [json.loads(ln) for ln in ckpt_c.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if saved_c:
+                payload.setdefault("p3_c_commit_edits", {})["judged_question_ids"] = [
+                    r["question_id"] for r in saved_c
+                ]
                 c_sys = [
                     "stale_cached_rag",
                     "lvm_kv_commit_vec_off",
@@ -2610,7 +2795,7 @@ def main() -> None:
                 payload.setdefault("p3_c_commit_edits", {})["official_judge_accuracy"] = (
                     judge_records_with_official_prompts(
                         j_runner,
-                        c_recs,
+                        saved_c,
                         c_sys,
                         judge_ckpt_path=judge_c_path,
                         label_prefix="P3-C",
@@ -2633,6 +2818,7 @@ def main() -> None:
 
     payload: dict[str, Any] = {
         "benchmark": "LongMemEval-S cleaned (Suite P3)",
+        "run_sha256": run_signature,
         "seed": int(args.seed),
         "config": {
             "n_total": len(data),
@@ -2646,11 +2832,19 @@ def main() -> None:
         },
         "p3_a1_retrieval": p3_a1,
     }
-    if args.out.exists():
+    if args.out.exists() and not args.overwrite_checkpoints:
         prev = json.loads(args.out.read_text(encoding="utf-8"))
-        for k in ("p3_a2_generation", "p3_b_abstention", "p3_c_commit_edits", "model_id"):
-            if k in prev:
-                payload[k] = prev[k]
+        if (
+            prev.get("run_sha256") == run_signature
+            and prev.get("config") == payload["config"]
+            and prev.get("model_id") == resolved_model_id
+        ):
+            for k in ("p3_a2_generation", "p3_b_abstention", "p3_c_commit_edits", "model_id", "judge_model_id"):
+                if k in prev:
+                    payload[k] = prev[k]
+            judge_path = args.judge_gguf or gguf_path
+            if not args.skip_gen and judge_path and prev.get("judge_model_id") != gguf_model_identity(judge_path):
+                _clear_judge_scores(payload)
 
     if not args.skip_gen:
         # Unload bi-encoder before loading Gemma 4 to maximize MPS/Metal memory headroom;
@@ -2685,7 +2879,7 @@ def main() -> None:
             llm_cache: dict[str, torch.Tensor] = {}
             if "p3_b" in parts or "p3_a2" in parts:
                 p3_b, verifiers, llm_cache = train_and_evaluate_p3_b_verifiers(
-                    runner, splits, embedder, llm_cache_path=ckpt_llm_emb
+                    runner, splits, embedder, llm_cache_path=ckpt_llm_emb, model_id=model_id
                 )
                 payload["p3_b_abstention"] = p3_b
 
@@ -2765,13 +2959,12 @@ def main() -> None:
             sep_judge_id = gguf_model_identity(args.judge_gguf)
             j_runner = LlamaCppLVMRunner.from_gguf(args.judge_gguf, n_ctx=4096, n_batch=1024)
             try:
-                if ckpt_a2.exists():
-                    a2_all = [json.loads(ln) for ln in ckpt_a2.read_text(encoding="utf-8").splitlines() if ln.strip()][: len(eval_items)]
-                    sys_keys = list(a2_all[0]["preds"].keys())
+                if a2_recs:
+                    sys_keys = list(a2_recs[0]["preds"].keys())
                     payload["p3_a2_generation"]["official_judge_accuracy"] = (
                         judge_records_with_official_prompts(
                             j_runner,
-                            a2_all,
+                            a2_recs,
                             sys_keys,
                             judge_ckpt_path=judge_checkpoint_path(args.out, "a2", sep_judge_id),
                             label_prefix="P3-A2",
@@ -2780,8 +2973,7 @@ def main() -> None:
                             overwrite_checkpoint=args.overwrite_checkpoints,
                         )
                     )
-                if ckpt_c.exists():
-                    c_all = [json.loads(ln) for ln in ckpt_c.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if c_recs:
                     c_sys = [
                         "stale_cached_rag",
                         "lvm_kv_commit_vec_off",
@@ -2791,7 +2983,7 @@ def main() -> None:
                     payload["p3_c_commit_edits"]["official_judge_accuracy"] = (
                         judge_records_with_official_prompts(
                             j_runner,
-                            c_all,
+                            c_recs,
                             c_sys,
                             judge_ckpt_path=judge_checkpoint_path(args.out, "c", sep_judge_id),
                             label_prefix="P3-C",
