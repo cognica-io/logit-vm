@@ -36,12 +36,12 @@ from typing import Any
 # PyTorch and Homebrew libggml each bundle libomp.dylib on macOS; allow coexistence safely.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
-import numpy as np
-import torch
-from torch import Tensor
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from torch import Tensor  # noqa: E402
 
-from logit_vm.accum import EpisodePhase, PrefixTrieACCUM
-from logit_vm.hf import (
+from logit_vm.accum import EpisodePhase, PrefixTrieACCUM  # noqa: E402
+from logit_vm.hf import (  # noqa: E402
     HiddenStateSlotTrigger,
     KVRegisterCache,
     LVMGenerationTrace,
@@ -538,7 +538,7 @@ class LlamaCppTokenizerAdapter:
             return "".join(parts)
 
         if self._chat_template:
-            try:
+            with contextlib.suppress(Exception):
                 from jinja2 import BaseLoader, Environment
 
                 env = Environment(loader=BaseLoader())
@@ -554,8 +554,6 @@ class LlamaCppTokenizerAdapter:
                         else "",
                     )
                 )
-            except Exception:
-                pass
 
         return "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant: "
 
@@ -949,7 +947,7 @@ class LlamaCppLVMRunner:
         if kv_register is not None:
             t_c0 = time.perf_counter()
             raw_state = kv_register.kv_cache
-            if not isinstance(raw_state, (bytes, bytearray)):
+            if not isinstance(raw_state, bytes | bytearray):
                 raise TypeError("kv_register.kv_cache must be serialized bytes for LlamaCppLVMRunner")
             buf = (ctypes.c_uint8 * len(raw_state)).from_buffer_copy(raw_state)
             restored = int(self._lib.lvm_llama_state_seq_set_data(h, buf, len(raw_state), 0))

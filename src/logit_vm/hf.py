@@ -19,6 +19,7 @@ Provides:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import math
@@ -158,14 +159,12 @@ class HFTokenizerAdapter:
             ids.update(int(x) for x in raw_eos if isinstance(x, int))
         # Gemma 4 / Gemma turn terminator (<turn|> or <end_of_turn>)
         for special in ("<turn|>", "<end_of_turn>"):
-            try:
+            with contextlib.suppress(Exception):
                 tid = self._tokenizer.convert_tokens_to_ids(special)
                 if isinstance(tid, int) and tid >= 0:
                     unk = getattr(self._tokenizer, "unk_token_id", None)
                     if unk is None or tid != unk:
                         ids.add(tid)
-            except Exception:
-                pass
         return frozenset(ids)
 
     def encode(self, text: str) -> list[int]:

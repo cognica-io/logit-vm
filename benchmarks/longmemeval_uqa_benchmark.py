@@ -133,6 +133,13 @@ def default_p3_out_path(model_id: str) -> Path:
     return REPO_ROOT / ".benchmarks" / "results" / f"longmemeval_uqa_{slugify_model_id(model_id)}_results.json"
 
 
+def judge_checkpoint_path(out_path: Path, part: str, judge_model_id: str | None = None) -> Path:
+    """Return a judge-model-scoped JSONL checkpoint path alongside `out_path`."""
+    if judge_model_id:
+        return out_path.with_suffix(f".judge_{part}_{slugify_model_id(judge_model_id)}.jsonl")
+    return out_path.with_suffix(f".judge_{part}.jsonl")
+
+
 def load_verified_jsonl_checkpoint(
     ckpt_path: Path,
     *,
@@ -2335,6 +2342,9 @@ def judge_records_with_official_prompts(
     *,
     judge_ckpt_path: Path,
     label_prefix: str = "P3-A2",
+    judge_model_id: str | None = None,
+    expected_qa_model_id: str | None = None,
+    overwrite_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Deterministically grade records using verbatim official LongMemEval judge prompts."""
     print("\n" + "=" * 78)
@@ -2343,14 +2353,26 @@ def judge_records_with_official_prompts(
     )
     print("=" * 78)
 
-    cache: dict[tuple[str, str], bool] = {}
-    if judge_ckpt_path.exists():
-        for ln in judge_ckpt_path.read_text(encoding="utf-8").splitlines():
-            if ln.strip():
-                row = json.loads(ln)
-                cache[(str(row["question_id"]), str(row["system"]))] = bool(row["correct"])
-        if cache:
-            print(f"  Loaded {len(cache)} cached judge labels from {judge_ckpt_path}")
+    resolved_judge_id = judge_model_id
+    if resolved_judge_id is None:
+        runner_id = getattr(judge_runner, "model_id", None)
+        if isinstance(runner_id, str) and runner_id.strip():
+            resolved_judge_id = runner_id.strip()
+
+    if overwrite_checkpoint and judge_ckpt_path.exists():
+        judge_ckpt_path.unlink()
+
+    loaded = load_verified_jsonl_checkpoint(
+        judge_ckpt_path,
+        expected_metadata={
+            "judge_model_id": resolved_judge_id,
+            "qa_model_id": expected_qa_model_id,
+        },
+        key_fn=lambda row: (str(row["question_id"]), str(row["system"])),
+    )
+    cache: dict[tuple[str, str], bool] = {k: bool(v["correct"]) for k, v in loaded.items()}
+    if cache:
+        print(f"  Loaded {len(cache)} cached judge labels from {judge_ckpt_path}")
 
     # Deduplicate identical responses for the same question to avoid redundant judge calls!
     resp_cache: dict[tuple[str, str], bool] = {}
@@ -2387,7 +2409,16 @@ def judge_records_with_official_prompts(
                     resp_cache[(qid, hyp)] = verdict
                     new_calls += 1
                 cache[(qid, sk)] = verdict
-                fh.write(json.dumps({"question_id": qid, "system": sk, "correct": verdict}) + "\n")
+                verdict_row: dict[str, Any] = {
+                    "question_id": qid,
+                    "system": sk,
+                    "correct": verdict,
+                }
+                if resolved_judge_id is not None:
+                    verdict_row["judge_model_id"] = resolved_judge_id
+                if expected_qa_model_id is not None:
+                    verdict_row["qa_model_id"] = expected_qa_model_id
+                fh.write(json.dumps(verdict_row) + "\n")
             if (idx + 1) % 30 == 0 or idx + 1 == len(records):
                 print(
                     f"  [Judge:{label_prefix} {idx + 1:3d}/{len(records)}] "
@@ -2509,7 +2540,20 @@ def main() -> None:
         judge_path = args.judge_gguf or args.gguf_path
         if not judge_path:
             raise ValueError("--judge-only requires --judge-gguf or --gguf-path")
-        print(f"Loading deterministic local judge: {Path(judge_path).name} ...")
+        judge_model_id = Path(judge_path).name
+        qa_model_id = payload.get("model_id")
+        judge_a2_path = judge_checkpoint_path(args.out, "a2", judge_model_id)
+        judge_c_path = judge_checkpoint_path(args.out, "c", judge_model_id)
+        if args.overwrite_checkpoints:
+            for p_rm in (
+                judge_a2_path,
+                judge_c_path,
+                args.out.with_suffix(".judge_a2.jsonl"),
+                args.out.with_suffix(".judge_c.jsonl"),
+            ):
+                if p_rm.exists():
+                    p_rm.unlink()
+        print(f"Loading deterministic local judge: {judge_model_id} ...")
         j_runner = LlamaCppLVMRunner.from_gguf(judge_path, n_ctx=4096, n_batch=1024)
         try:
             if ckpt_a2.exists():
@@ -2521,8 +2565,11 @@ def main() -> None:
                         j_runner,
                         a2_recs,
                         sys_keys,
-                        judge_ckpt_path=args.out.with_suffix(".judge_a2.jsonl"),
+                        judge_ckpt_path=judge_a2_path,
                         label_prefix="P3-A2",
+                        judge_model_id=judge_model_id,
+                        expected_qa_model_id=qa_model_id,
+                        overwrite_checkpoint=args.overwrite_checkpoints,
                     )
                 )
             if ckpt_c.exists():
@@ -2538,11 +2585,14 @@ def main() -> None:
                         j_runner,
                         c_recs,
                         c_sys,
-                        judge_ckpt_path=args.out.with_suffix(".judge_c.jsonl"),
+                        judge_ckpt_path=judge_c_path,
                         label_prefix="P3-C",
+                        judge_model_id=judge_model_id,
+                        expected_qa_model_id=qa_model_id,
+                        overwrite_checkpoint=args.overwrite_checkpoints,
                     )
                 )
-            payload["judge_model_id"] = Path(judge_path).name
+            payload["judge_model_id"] = judge_model_id
         finally:
             j_runner.close()
         args.out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -2648,8 +2698,11 @@ def main() -> None:
                             runner,
                             a2_recs,
                             sys_keys,
-                            judge_ckpt_path=args.out.with_suffix(".judge_a2.jsonl"),
+                            judge_ckpt_path=judge_checkpoint_path(args.out, "a2", model_id),
                             label_prefix="P3-A2",
+                            judge_model_id=model_id,
+                            expected_qa_model_id=model_id,
+                            overwrite_checkpoint=args.overwrite_checkpoints,
                         )
                     )
                 if c_recs:
@@ -2664,8 +2717,11 @@ def main() -> None:
                             runner,
                             c_recs,
                             c_sys,
-                            judge_ckpt_path=args.out.with_suffix(".judge_c.jsonl"),
+                            judge_ckpt_path=judge_checkpoint_path(args.out, "c", model_id),
                             label_prefix="P3-C",
+                            judge_model_id=model_id,
+                            expected_qa_model_id=model_id,
+                            overwrite_checkpoint=args.overwrite_checkpoints,
                         )
                     )
                 payload["judge_model_id"] = model_id
@@ -2679,6 +2735,7 @@ def main() -> None:
 
         # Optional separate 26B judge pass when main model was E2B
         if args.judge_gguf and args.judge_gguf != gguf_path:
+            sep_judge_id = Path(args.judge_gguf).name
             j_runner = LlamaCppLVMRunner.from_gguf(args.judge_gguf, n_ctx=4096, n_batch=1024)
             try:
                 if ckpt_a2.exists():
@@ -2689,8 +2746,11 @@ def main() -> None:
                             j_runner,
                             a2_all,
                             sys_keys,
-                            judge_ckpt_path=args.out.with_suffix(".judge_a2.jsonl"),
+                            judge_ckpt_path=judge_checkpoint_path(args.out, "a2", sep_judge_id),
                             label_prefix="P3-A2",
+                            judge_model_id=sep_judge_id,
+                            expected_qa_model_id=model_id,
+                            overwrite_checkpoint=args.overwrite_checkpoints,
                         )
                     )
                 if ckpt_c.exists():
@@ -2706,11 +2766,14 @@ def main() -> None:
                             j_runner,
                             c_all,
                             c_sys,
-                            judge_ckpt_path=args.out.with_suffix(".judge_c.jsonl"),
+                            judge_ckpt_path=judge_checkpoint_path(args.out, "c", sep_judge_id),
                             label_prefix="P3-C",
+                            judge_model_id=sep_judge_id,
+                            expected_qa_model_id=model_id,
+                            overwrite_checkpoint=args.overwrite_checkpoints,
                         )
                     )
-                payload["judge_model_id"] = Path(args.judge_gguf).name
+                payload["judge_model_id"] = sep_judge_id
             finally:
                 j_runner.close()
 

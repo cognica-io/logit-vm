@@ -105,3 +105,164 @@ def test_longmemeval_checkpoint_loader_rejects_cross_model_and_untagged_reuse(
             legacy,
             expected_metadata={"qa_model_id": "gpt-5.4"},
         )
+
+
+def test_local_judge_only_isolates_judge_models_and_honors_overwrite_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: switching local judge model or passing --overwrite-checkpoints in --judge-only must re-score."""
+    from types import SimpleNamespace
+
+    lme = _load_benchmark_module("longmemeval_uqa_benchmark")
+
+    class _MockJudgeRunner:
+        def __init__(self, verdict_text: str) -> None:
+            self.verdict_text = verdict_text
+            self.calls = 0
+
+        def generate_with_episode(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            episode: Any = None,
+            max_new_tokens: int = 6,
+        ) -> Any:
+            del messages, episode, max_new_tokens
+            self.calls += 1
+            return SimpleNamespace(generated_text=self.verdict_text)
+
+        def close(self) -> None:
+            pass
+
+    sample_rec = {
+        "question_id": "q1",
+        "question_type": "single-session-user",
+        "is_abs": False,
+        "question": "What city did I move to?",
+        "gold_answer": "Seoul",
+        "preds": {"lvm_hybrid_coi_kv": "Seoul"},
+    }
+
+    # 1. Direct judge_records_with_official_prompts provenance guard on a shared checkpoint path
+    shared_ckpt = tmp_path / "shared.judge.jsonl"
+    ja = _MockJudgeRunner("yes")
+    res_a = lme.judge_records_with_official_prompts(
+        ja,
+        [sample_rec],
+        ["lvm_hybrid_coi_kv"],
+        judge_ckpt_path=shared_ckpt,
+        judge_model_id="JudgeA.gguf",
+        expected_qa_model_id="E2B",
+    )
+    assert ja.calls == 1 and res_a["lvm_hybrid_coi_kv"]["overall_acc"] == pytest.approx(1.0)
+
+    # Different judge on the SAME checkpoint path MUST fail loudly rather than reusing Judge A
+    jb = _MockJudgeRunner("no")
+    with pytest.raises(ValueError, match="Checkpoint provenance mismatch"):
+        lme.judge_records_with_official_prompts(
+            jb,
+            [sample_rec],
+            ["lvm_hybrid_coi_kv"],
+            judge_ckpt_path=shared_ckpt,
+            judge_model_id="JudgeB.gguf",
+            expected_qa_model_id="E2B",
+        )
+    assert jb.calls == 0
+
+    # Explicit overwrite_checkpoint=True replaces Judge A's checkpoint cleanly
+    res_b_ow = lme.judge_records_with_official_prompts(
+        jb,
+        [sample_rec],
+        ["lvm_hybrid_coi_kv"],
+        judge_ckpt_path=shared_ckpt,
+        judge_model_id="JudgeB.gguf",
+        expected_qa_model_id="E2B",
+        overwrite_checkpoint=True,
+    )
+    assert jb.calls == 1 and res_b_ow["lvm_hybrid_coi_kv"]["overall_acc"] == pytest.approx(0.0)
+
+    # 2. End-to-end --judge-only CLI path with same --out across Judge A -> Judge B -> overwrite
+    out_json = tmp_path / "run_results.json"
+    out_json.write_text(json.dumps({"model_id": "E2B"}), encoding="utf-8")
+    ckpt_a2 = out_json.with_suffix(".p3a2_records.jsonl")
+    ckpt_a2.write_text(json.dumps(sample_rec) + "\n", encoding="utf-8")
+
+    # Stub dataset loader (not needed for judging saved ckpt_a2)
+    dummy_data = [
+        {
+            "question_id": "q1",
+            "question_type": "single-session-user",
+            "question": "What city did I move to?",
+            "answer": "Seoul",
+            "question_date": "2024/01/01 (Mon) 10:00",
+            "haystack_session_ids": ["s1"],
+            "haystack_dates": ["2024/01/01 (Mon) 09:00"],
+            "haystack_sessions": [[{"role": "user", "content": "I moved to Seoul."}]],
+            "answer_session_ids": ["s1"],
+        }
+    ]
+    monkeypatch.setattr(lme, "ensure_longmemeval_data", lambda _p, allow_download=False: dummy_data)
+    monkeypatch.setattr(
+        lme,
+        "build_nested_evaluation_order",
+        lambda d, seed=42: (
+            d,
+            {"p3b_train": [], "p3b_cal": [], "p3b_abs_official": [], "p3b_heldout_del": []},
+        ),
+    )
+
+    runners: dict[str, _MockJudgeRunner] = {}
+
+    def _fake_from_gguf(path: str, **_kwargs: Any) -> _MockJudgeRunner:
+        name = Path(path).name
+        verdict = "yes" if "JudgeA" in name else "no"
+        r = _MockJudgeRunner(verdict)
+        runners[name] = r
+        return r
+
+    monkeypatch.setattr(lme.LlamaCppLVMRunner, "from_gguf", staticmethod(_fake_from_gguf))
+
+    # Run 1: JudgeA -> 1 call, 100%
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prog", "--judge-only", "--out", str(out_json), "--judge-gguf", "/tmp/JudgeA.gguf", "--n-gen", "1"],
+    )
+    lme.main()
+    p1 = json.loads(out_json.read_text(encoding="utf-8"))
+    assert runners["JudgeA.gguf"].calls == 1
+    assert p1["judge_model_id"] == "JudgeA.gguf"
+    assert p1["p3_a2_generation"]["official_judge_accuracy"]["lvm_hybrid_coi_kv"]["overall_acc"] == pytest.approx(1.0)
+
+    # Run 2: JudgeB on SAME --out -> MUST NOT reuse JudgeA cache! 1 call, 0%
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prog", "--judge-only", "--out", str(out_json), "--judge-gguf", "/tmp/JudgeB.gguf", "--n-gen", "1"],
+    )
+    lme.main()
+    p2 = json.loads(out_json.read_text(encoding="utf-8"))
+    assert runners["JudgeB.gguf"].calls == 1
+    assert p2["judge_model_id"] == "JudgeB.gguf"
+    assert p2["p3_a2_generation"]["official_judge_accuracy"]["lvm_hybrid_coi_kv"]["overall_acc"] == pytest.approx(0.0)
+
+    # Run 3: JudgeB again WITH --overwrite-checkpoints -> MUST re-invoke judge (1 call) while keeping ckpt_a2!
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "prog",
+            "--judge-only",
+            "--overwrite-checkpoints",
+            "--out",
+            str(out_json),
+            "--judge-gguf",
+            "/tmp/JudgeB.gguf",
+            "--n-gen",
+            "1",
+        ],
+    )
+    lme.main()
+    assert runners["JudgeB.gguf"].calls == 1
+    assert ckpt_a2.exists()
+

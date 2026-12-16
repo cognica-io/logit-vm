@@ -38,13 +38,13 @@ from logit_vm.semiring import (
 
 
 def _as_int(val: Any) -> int:
-    if isinstance(val, (int, float, str)):
+    if isinstance(val, int | float | str):
         return int(val)
     raise LVMExecutionError(f"Expected numeric id, got {val!r}")
 
 
 def _as_float(val: Any) -> float:
-    if isinstance(val, (int, float, str)):
+    if isinstance(val, int | float | str):
         return float(val)
     raise LVMExecutionError(f"Expected numeric score, got {val!r}")
 
