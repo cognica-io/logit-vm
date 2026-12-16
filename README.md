@@ -67,11 +67,13 @@ Zero oracle hints, running strictly on top of `src/logit_vm/` over pooled UQA Wi
 | **HotpotQA (`9,796` docs) — Retrieval `Both@4` (`N=1,000`)** | `44.1% -> 66.9%` | `44.1% -> 66.9%` | `+22.8 pp` over 1-hop BM25 (`Both@8 82.5%`) |
 | **HotpotQA — Live QA EM / F1 (`N=500`, BM25 $\to$ LVM 2-Hop)** | `31.8/40.5 ->` **`41.0/52.7%`** | `42.4/51.7 ->` **`51.4/64.6%`** | **`+9.0–9.2 pp` EM / `+12.2–12.9 pp` F1** (`2.61x–3.03x` warm KV) |
 | **HotpotQA — Hard-Distractor `VERIFY_WITNESS` AUROC (`N=100`)** | **`0.8026`** (`0.099 ms`) | **`0.7675`** (`0.118 ms`) | Beats `BM25 (0.706)` & `max_p_cond (0.695)` |
-| **HotpotQA — Live `COMMIT` Edits (`N=60`, KV-Only $\to$ Hybrid)** | `40.0% ->` **`93.3%` EM** | `46.7% ->` **`90.0%` EM** | `96.4%–97.5%` F1 (`60/60` epoch invalidations) |
+| **HotpotQA — Live `COMMIT` Edits (`N=60`, Unassisted KV $\to$ Ctrl Trie)** | `40.0% ->` **`93.3%` EM** | `46.7% ->` **`90.0%` EM** | `96.4%–97.5%` F1 (`60/60` epoch invalidations) |
 | **MuSiQue-Full (`14,355` docs) — CoI `All@6` (`N=400`, BM25 `15.8%`)** | **`35.5%`** (`2.25x`) | **`53.8%`** (`3.41x`) | 26B: 2h `71.5%`, 3h `50.0%` (`5x`), 4h `15.0%` |
 | **MuSiQue-Full — Live QA EM / F1 (`N=400`, BM25 $\to$ LVM CoI)** | `17.2/23.5 ->` **`20.5/28.7%`** | `21.5/28.5 ->` **`34.0/43.7%`** | **26B: `+12.5 pp` EM / `+15.2 pp` F1** (`3.10x–3.64x` warm KV) |
 | **MuSiQue-Full — Official Paired Answerability (`150` pairs)** | `0.6760` (`GS-F1 10.5%`) | `0.6821` (`GS-F1 12.8%`) | Triples Group Sufficiency F1 vs. BM25 (`3.7%–4.1%`) |
-| **MuSiQue-Full — Live `COMMIT` Edits (`N=60`, KV-Only $\to$ Hybrid)** | `61.7% ->` **`95.0%` EM** | `58.3% ->` **`93.3%` EM** | `97.7%–98.2%` F1; **`100%` on 4-hop edits** |
+| **MuSiQue-Full — Live `COMMIT` Edits (`N=60`, Unassisted KV $\to$ Ctrl Trie)** | `61.7% ->` **`95.0%` EM** | `58.3% ->` **`93.3%` EM** | `97.7%–98.2%` F1; **`100%` on 4-hop edits** |
+
+*In Live `COMMIT` Edits (P1-C / P2-C), `Unassisted KV` measures post-`COMMIT` epoch invalidation + retrieval with zero target injection, while `Ctrl Trie` measures controlled `ACCUM_TRIE` logit-override fidelity when the updated target value is supplied to `PrefixTrieACCUM` at unified `scale=1.0`.*
 
 ### 3. Official Public Long-Term Conversational Memory: LongMemEval-S (Suite P3, Full `500/500`)
 
@@ -86,9 +88,10 @@ Evaluated over all `500` ~115K-token user histories (`470` answerable + `30` off
 | **P3-A3 (`4.1-mini` Ingest):** Distilled Facts-Only (`Top-30`) | — | `77.8%` (`SS-A 32.1%`) | `74.6%` (`SS-A 32.1%`) | `79.6%` (`SS-A 37.5%`) |
 | **P3-A3 (`4.1-mini` Ingest):** **Dual-Layer Hybrid (`28` + `5` raw)** | — | **`87.0%`** (**`95.8%` Orc**) | **`83.2%`** (**`94.1%` Orc**) | **`86.6%`** (**`93.7%` Orc**) |
 | **P3-A3:** Untruncated Gold Oracle *(Official `gpt-4o` Judge)* | — | `90.8%` (`SS-A 100%`, `Multi 80.2%`) | `88.4%` (`SS-A 98.2%`, `KU 94.4%`) | `92.4%` (`SS-U 98.4%`, `SS-P 90.0%`) |
-| **P3-C (`N=60`):** Official `knowledge-update` Live `COMMIT` | `10% ->` **`95.0%`** | `10% ->` **`100.0%`** | — | — |
+| **P3-C (`N=60`):** Unassisted `COMMIT` (`Stale -> KV-Only [vec=ON]`, `0%` hint) | `10.0% ->` **`71.7%`** | `10.0% ->` **`93.3%`** | — | — |
+| **P3-C (`N=60`):** Controlled `ACCUM_TRIE` Override *(supplied target $\le 48$ chars)* | **`95.0%`** | **`100.0%`** | — | — |
 
-*In P3-A3, all three readers (`Gemma 4 26B-A4B-it`, `gpt-4o-2024-08-06`, and `gpt-5.4`) reuse the identical cached `111,206`-fact ledger (`18,464` deduplicated sessions, `~0.033 USD/user` one-time ingestion, `29.6 ms/q` dual-table retrieval) and are graded by the exact official `gpt-4o-2024-08-06` judge (`evaluate_qa.py`).*
+*In P3-A3, all three readers (`Gemma 4 26B-A4B-it`, `gpt-4o-2024-08-06`, and `gpt-5.4`) reuse the identical cached `111,206`-fact ledger (`18,464` deduplicated sessions, `~0.033 USD/user` one-time ingestion, `29.6 ms/q` dual-table retrieval) with model-scoped checkpoints and are graded by the exact official `gpt-4o-2024-08-06` judge (`evaluate_qa.py`). In P3-C, `Unassisted COMMIT` uses zero target injection (pure epoch invalidation + UQA retrieval; `vec=OFF` achieves `70.0%` E2B / `90.0%` 26B-A4B), while `Controlled ACCUM_TRIE Override` isolates logit-level generation override fidelity when a concise updated target value (`<= 48` chars, excluding `yes`/`no`) is supplied directly to `PrefixTrieACCUM`.*
 
 ---
 
@@ -152,22 +155,23 @@ python3 benchmarks/longmemeval_uqa_benchmark.py --gguf-path /path/to/gemma-4-26B
   --n-gen 500 --n-commit 60
 
 # Suite P3 API Extension (gpt-4o raw) & P3-A3 Dual-Layer Offline Distillation (gpt-4o / gpt-5.4 / local 26B-A4B)
+# Note: default --out and JSONL checkpoints auto-scope per QA/judge model with strict provenance checks.
 OPENAI_API_KEY=... python3 benchmarks/longmemeval_openai_benchmark.py \
   --model gpt-4o-2024-08-06 --judge-model gpt-4o-2024-08-06 --n-gen 500 --workers 16
 
 OPENAI_API_KEY=... python3 benchmarks/longmemeval_distilled_benchmark.py \
-  --coi-subq-cache .benchmarks/results/longmemeval_openai_results.coi_subqueries.json \
-  --coi-ret-cache .benchmarks/results/longmemeval_openai_results.coi_retrieval.json \
+  --coi-subq-cache .benchmarks/results/longmemeval_openai_gpt-4o-2024-08-06__judge_gpt-4o-2024-08-06_results.coi_subqueries.json \
+  --coi-ret-cache .benchmarks/results/longmemeval_openai_gpt-4o-2024-08-06__judge_gpt-4o-2024-08-06_results.coi_retrieval.json \
   --n-gen 500 --ingest-workers 48 --qa-workers 16
 
 OPENAI_API_KEY=... python3 benchmarks/longmemeval_distilled_benchmark.py \
-  --coi-subq-cache .benchmarks/results/longmemeval_openai_results.coi_subqueries.json \
-  --coi-ret-cache .benchmarks/results/longmemeval_openai_results.coi_retrieval.json \
+  --coi-subq-cache .benchmarks/results/longmemeval_openai_gpt-4o-2024-08-06__judge_gpt-4o-2024-08-06_results.coi_subqueries.json \
+  --coi-ret-cache .benchmarks/results/longmemeval_openai_gpt-4o-2024-08-06__judge_gpt-4o-2024-08-06_results.coi_retrieval.json \
   --qa-model gpt-5.4 --judge-model gpt-4o-2024-08-06 --n-gen 500 --max-tokens 512 --qa-workers 16
 
 OPENAI_API_KEY=... python3 benchmarks/longmemeval_distilled_benchmark.py \
-  --coi-subq-cache .benchmarks/results/longmemeval_openai_results.coi_subqueries.json \
-  --coi-ret-cache .benchmarks/results/longmemeval_openai_results.coi_retrieval.json \
+  --coi-subq-cache .benchmarks/results/longmemeval_openai_gpt-4o-2024-08-06__judge_gpt-4o-2024-08-06_results.coi_subqueries.json \
+  --coi-ret-cache .benchmarks/results/longmemeval_openai_gpt-4o-2024-08-06__judge_gpt-4o-2024-08-06_results.coi_retrieval.json \
   --qa-gguf /path/to/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf --judge-model gpt-4o-2024-08-06 --n-gen 500 --max-tokens 256
 ```
 

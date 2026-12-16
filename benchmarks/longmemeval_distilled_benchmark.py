@@ -70,6 +70,17 @@ DEFAULT_DISTILL_CACHE = Path(".benchmarks/cache/longmemeval_s_distilled_41mini.j
 DEFAULT_FACT_EMB_CACHE = Path(".benchmarks/cache/longmemeval_s_distilled_41mini_emb.npz")
 DEFAULT_OUT_PATH = Path(".benchmarks/results/longmemeval_distilled_gpt4o_results.json")
 
+
+def default_distilled_out_path(qa_model_id: str, judge_model_id: str) -> Path:
+    """Return a QA-model- and judge-model-scoped default output/checkpoint path.
+
+    Prevents runs with different `--qa-model` / `--qa-gguf` or `--judge-model` flags from
+    sharing default `.qa_records.jsonl` / `.judge.jsonl` checkpoints.
+    """
+    qa_slug = lme.slugify_model_id(qa_model_id)
+    j_slug = lme.slugify_model_id(judge_model_id)
+    return lme.REPO_ROOT / ".benchmarks" / "results" / f"longmemeval_distilled_{qa_slug}__judge_{j_slug}_results.json"
+
 _DOW_MAP = {
     "monday": 0,
     "tuesday": 1,
@@ -745,8 +756,8 @@ def stage4_run_distilled_qa_and_judge(
     qa_gguf: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     print("\n" + "=" * 78)
-    qa_label = Path(qa_gguf).name if qa_gguf else qa_model
-    print(f"[Stage 3-4] UQA Distilled Retrieval + {qa_label} QA (N={len(eval_items)}, 3 systems)")
+    qa_model_id = Path(qa_gguf).name if qa_gguf else qa_model
+    print(f"[Stage 3-4] UQA Distilled Retrieval + {qa_model_id} QA (N={len(eval_items)}, 3 systems)")
     print("=" * 78)
 
     # Pre-encode any CoI subqueries not yet in q_embedder
@@ -764,14 +775,12 @@ def stage4_run_distilled_qa_and_judge(
             q_embedder._live_q_cache[sq] = v
         q_embedder.unload_model()
 
-    done_by_qid: dict[str, dict[str, Any]] = {}
-    if ckpt_qa.exists():
-        for ln in ckpt_qa.read_text(encoding="utf-8").splitlines():
-            if ln.strip():
-                rec = json.loads(ln)
-                done_by_qid[str(rec["question_id"])] = rec
-        if done_by_qid:
-            print(f"  Resuming from {len(done_by_qid)} checkpointed QA records in {ckpt_qa}")
+    done_by_qid: dict[str, dict[str, Any]] = lme.load_verified_jsonl_checkpoint(
+        ckpt_qa,
+        expected_metadata={"qa_model_id": qa_model_id, "max_tokens": int(max_tokens)},
+    )
+    if done_by_qid:
+        print(f"  Resuming from {len(done_by_qid)} checkpointed QA records in {ckpt_qa}")
 
     # Deterministically execute UQA retrieval for all un-checkpointed items on CPU first (thread-safe!)
     todo_items = [it for it in eval_items if str(it["question_id"]) not in done_by_qid]
@@ -868,6 +877,8 @@ def stage4_run_distilled_qa_and_judge(
         )
         rec = {
             "question_id": qid,
+            "qa_model_id": qa_model_id,
+            "max_tokens": int(max_tokens),
             "question_type": str(it["question_type"]),
             "is_abs": lme.is_abstention_item(it),
             "question_date": q_date,
@@ -921,6 +932,8 @@ def stage4_run_distilled_qa_and_judge(
                     pred_or, lat_or = _gen_local(prep["oracle_sys"])
                     rec = {
                         "question_id": qid,
+                        "qa_model_id": qa_model_id,
+                        "max_tokens": int(max_tokens),
                         "question_type": str(it["question_type"]),
                         "is_abs": lme.is_abstention_item(it),
                         "question_date": q_date,
@@ -977,6 +990,7 @@ def stage4_run_distilled_qa_and_judge(
         ["lvm_distilled_facts_only", "lvm_distilled_hybrid", "oracle_gold_kv"],
         judge_ckpt_path=ckpt_judge,
         workers=workers,
+        expected_qa_model_id=qa_model_id,
     )
     # Rename oracle_gold_kv -> oracle_gold_full cleanly in output
     judge_clean = {
@@ -1017,7 +1031,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--ingest-workers", type=int, default=32)
     p.add_argument("--qa-workers", type=int, default=16)
-    p.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Results JSON path (defaults to QA/judge model-scoped path under .benchmarks/results/)",
+    )
+    p.add_argument(
+        "--overwrite-checkpoints",
+        action="store_true",
+        help="Remove existing QA and judge checkpoints at --out before running",
+    )
     return p.parse_args()
 
 
@@ -1026,14 +1050,25 @@ def main() -> None:
     args = parse_args()
     t0 = time.perf_counter()
 
+    qa_model_id = Path(args.qa_gguf).name if args.qa_gguf else args.qa_model
+    if args.out is None:
+        args.out = default_distilled_out_path(qa_model_id, args.judge_model)
+
     data = lme.ensure_longmemeval_data(args.data_path, allow_download=False)
     ordered, _ = lme.build_nested_evaluation_order(data, seed=args.seed)
     eval_items = ordered[: min(args.n_gen, len(ordered))]
 
     print(
         f"Loaded LongMemEval-S ({len(data)}q) | Ingest={args.ingest_model} | "
-        f"QA={args.qa_model} | Judge={args.judge_model} | N={len(eval_items)}"
+        f"QA={qa_model_id} | Judge={args.judge_model} | N={len(eval_items)} | Out={args.out}"
     )
+
+    ckpt_qa = args.out.with_suffix(".qa_records.jsonl")
+    ckpt_judge = args.out.with_suffix(".judge.jsonl")
+    if args.overwrite_checkpoints:
+        for p_rm in (ckpt_qa, ckpt_judge):
+            if p_rm.exists():
+                p_rm.unlink()
 
     client = lme_oai.OpenAIChatClient()
     distilled_by_hash = stage1_distill_unique_sessions(
@@ -1064,8 +1099,8 @@ def main() -> None:
         coi_ret,
         q_embedder,
         fact_embedder,
-        ckpt_qa=args.out.with_suffix(".qa_records.jsonl"),
-        ckpt_judge=args.out.with_suffix(".judge.jsonl"),
+        ckpt_qa=ckpt_qa,
+        ckpt_judge=ckpt_judge,
         hyp_dir=args.out.with_suffix(".hypotheses"),
         workers=args.qa_workers,
         max_tokens=args.max_tokens,

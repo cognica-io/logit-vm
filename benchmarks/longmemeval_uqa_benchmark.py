@@ -56,8 +56,13 @@ hints and an explicit **`SCORE_VECTOR` OFF vs. ON** multimodal ablation across f
       Replays official `knowledge-update` histories chronologically up to the stale session
       `s_old` (Epoch 0, caching `TypedKVRegister`), then commits the superseding session
       `s_new` via atomic `WRITE + COMMIT` (advancing Epoch 0 -> 1 with deterministic cache
-      invalidation), comparing `Stale Cached RAG` vs. `LVM Epoch-Invalidated KV (vec=OFF)`
-      vs. `LVM Epoch-Invalidated KV (vec=ON)` vs. `LVM Hybrid (KV + ACCUM_TRIE, scale=1.0)`.
+      invalidation). Separately reports:
+        - Unassisted post-`COMMIT` recovery (0% target injection): `Stale Cached RAG` vs.
+          `LVM Epoch-Invalidated KV (vec=OFF)` vs. `LVM Epoch-Invalidated KV (vec=ON)`
+        - Controlled `ACCUM_TRIE` target-override ablation (`lvm_hybrid_commit_scale1`):
+          injects the supplied concise updated target string (`<= 48` chars, excluding
+          `yes`/`no`) into `PrefixTrieACCUM` at unified `scale=1.0` to isolate logit-level
+          generation override fidelity decoupled from upstream value extraction.
 
   - Built-in Deterministic Official Judge (`--judge-gguf` / `--judge-only`):
       Applies the verbatim category-specific prompt templates from official LongMemEval
@@ -113,6 +118,53 @@ DEFAULT_EMB_CACHE_PATH = REPO_ROOT / ".benchmarks" / "cache" / "longmemeval_s_mi
 DEFAULT_RET_CACHE_PATH = REPO_ROOT / ".benchmarks" / "cache" / "longmemeval_s_p3a1_ret.json"
 DEFAULT_OUT_PATH = REPO_ROOT / ".benchmarks" / "longmemeval_suite_p3_results.json"
 DEFAULT_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
+
+def slugify_model_id(model_id: str) -> str:
+    """Return a filesystem-safe, model-unique slug for checkpoint and output path scoping."""
+    raw = model_id.strip()
+    name = Path(raw).stem if raw.lower().endswith(".gguf") else raw
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-").lower()
+    return slug or "model"
+
+
+def default_p3_out_path(model_id: str) -> Path:
+    """Return a model-scoped default results/checkpoint path to prevent cross-model reuse."""
+    return REPO_ROOT / ".benchmarks" / "results" / f"longmemeval_uqa_{slugify_model_id(model_id)}_results.json"
+
+
+def load_verified_jsonl_checkpoint(
+    ckpt_path: Path,
+    *,
+    expected_metadata: dict[str, Any],
+    key_fn: Any = None,
+) -> dict[Any, dict[str, Any]]:
+    """Load a JSONL checkpoint while refusing cross-model or mismatched-config reuse.
+
+    Every checkpoint line must carry exact matching provenance values for every non-None key
+    in `expected_metadata` (e.g. `qa_model_id`, `judge_model_id`, `max_tokens`). Untagged
+    legacy lines or mismatched records raise `ValueError` instead of silently mixing models.
+    """
+    out: dict[Any, dict[str, Any]] = {}
+    if not ckpt_path.exists():
+        return out
+    for line_no, line in enumerate(ckpt_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        for key, expected in expected_metadata.items():
+            if expected is None:
+                continue
+            actual = rec.get(key)
+            if actual != expected:
+                raise ValueError(
+                    f"Checkpoint provenance mismatch in {ckpt_path} (line {line_no}): "
+                    f"{key}={actual!r} does not match active run {key}={expected!r}. "
+                    "Pass a distinct --out path or --overwrite-checkpoints."
+                )
+        rec_key = key_fn(rec) if key_fn is not None else str(rec["question_id"])
+        out[rec_key] = rec
+    return out
 OFFICIAL_LONGMEMEVAL_URL = (
     "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/"
     "longmemeval_s_cleaned.json"
@@ -1649,6 +1701,7 @@ def run_part_p3_a2_generation(
     *,
     ckpt_records_path: Path,
     hyp_dir: Path,
+    model_id: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     print("\n" + "=" * 78)
     print(
@@ -1659,14 +1712,12 @@ def run_part_p3_a2_generation(
     tap_pair = runner.default_tap_layers(fractions=(0.34, 0.74))
     tap_layers: tuple[int, int] = (int(tap_pair[0]), int(tap_pair[-1]))
 
-    done_by_qid: dict[str, dict[str, Any]] = {}
-    if ckpt_records_path.exists():
-        for line in ckpt_records_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                done_by_qid[str(rec["question_id"])] = rec
-        if done_by_qid:
-            print(f"  [P3-A2] Resuming from {len(done_by_qid)} checkpointed questions in {ckpt_records_path}")
+    done_by_qid: dict[str, dict[str, Any]] = load_verified_jsonl_checkpoint(
+        ckpt_records_path,
+        expected_metadata={"model_id": model_id},
+    )
+    if done_by_qid:
+        print(f"  [P3-A2] Resuming from {len(done_by_qid)} checkpointed questions in {ckpt_records_path}")
 
     kv_cache = KVRegisterCache()
     records: list[dict[str, Any]] = []
@@ -1798,6 +1849,8 @@ def run_part_p3_a2_generation(
                 "oracle_gold_kv": lat_orc,
             },
         }
+        if model_id is not None:
+            rec_entry["model_id"] = model_id
         records.append(rec_entry)
         ckpt_records_path.parent.mkdir(parents=True, exist_ok=True)
         with ckpt_records_path.open("a", encoding="utf-8") as fh:
@@ -1909,8 +1962,18 @@ def run_part_p3_c_knowledge_update_commit(
     *,
     n_commit: int = 60,
     ckpt_path: Path | None = None,
+    model_id: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Replay official `knowledge-update` histories across real atomic `WRITE + COMMIT` epochs."""
+    """Replay official `knowledge-update` histories across real atomic `WRITE + COMMIT` epochs.
+
+    Separates two distinct conditions:
+      - Unassisted post-COMMIT recovery (`lvm_kv_commit_vec_off`, `lvm_kv_commit_vec_on`):
+        0% target injection; relies purely on atomic COMMIT epoch invalidation + UQA retrieval.
+      - Controlled ACCUM_TRIE target-override ablation (`lvm_hybrid_commit_scale1`):
+        injects the supplied concise updated target string (`<= 48` chars, excluding yes/no)
+        into `PrefixTrieACCUM` at unified `scale=1.0` to isolate logit-level generation override
+        fidelity when a structured update value is provided.
+    """
     print("\n" + "=" * 78)
     print(f"[P3-C] Official Knowledge-Update Live Atomic WRITE + COMMIT (target N={n_commit})")
     print("=" * 78)
@@ -1929,14 +1992,13 @@ def run_part_p3_c_knowledge_update_commit(
         if len(selected) >= n_commit:
             break
 
-    done_by_qid: dict[str, dict[str, Any]] = {}
-    if ckpt_path is not None and ckpt_path.exists():
-        for line in ckpt_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                done_by_qid[str(rec["question_id"])] = rec
-        if done_by_qid:
-            print(f"  [P3-C] Resuming from {len(done_by_qid)} checkpointed KU edits")
+    done_by_qid: dict[str, dict[str, Any]] = (
+        load_verified_jsonl_checkpoint(ckpt_path, expected_metadata={"model_id": model_id})
+        if ckpt_path is not None
+        else {}
+    )
+    if done_by_qid:
+        print(f"  [P3-C] Resuming from {len(done_by_qid)} checkpointed KU edits")
 
     kv_cache = KVRegisterCache()
     records: list[dict[str, Any]] = []
@@ -2076,8 +2138,10 @@ def run_part_p3_c_knowledge_update_commit(
                 max_new_tokens=64,
             )
 
-            # D. LVM Hybrid (TypedKVRegister [vec=ON] + ACCUM_TRIE at unified scale=1.0)
-            # Only inject concise factual value forms (<= 48 chars) via PrefixTrieACCUM
+            # D. Controlled ACCUM_TRIE Target-Override Ablation (TypedKVRegister [vec=ON] +
+            # PrefixTrieACCUM at unified scale=1.0). Injects the supplied concise updated target
+            # string (<= 48 chars, excluding yes/no) to measure logit-level generation override
+            # fidelity separately from unassisted retrieval/extraction (Arms B & C above).
             trie_ep: PrefixTrieACCUM[str] | None = None
             if 1 <= len(gold_ans) <= 48 and gold_ans.lower() not in {"yes", "no", "yes.", "no."}:
                 ev_rel = LogitRelation.from_evidence({gold_ans: 12.0}, e_null=-4.0, reliability=1.0)
@@ -2109,7 +2173,7 @@ def run_part_p3_c_knowledge_update_commit(
             db_txt.close()
             db_hyb.close()
 
-        rec = {
+        rec: dict[str, Any] = {
             "question_id": qid,
             "question_type": "knowledge-update",
             "is_abs": False,
@@ -2117,6 +2181,7 @@ def run_part_p3_c_knowledge_update_commit(
             "gold_answer": gold_ans,
             "newest_sid": newest_sid,
             "epoch_invalidated": bool(evicted),
+            "trie_target_injected": bool(trie_ep is not None),
             "new_sess_recalled_off": any(
                 ex["sid"] == newest_sid for ex in all_exchanges if int(ex["doc_id"]) in post_txt_ids
             ),
@@ -2137,6 +2202,8 @@ def run_part_p3_c_knowledge_update_commit(
                 "lvm_hybrid_commit_scale1": token_f1(pred_hybrid, gold_ans),
             },
         }
+        if model_id is not None:
+            rec["model_id"] = model_id
         records.append(rec)
         if ckpt_path is not None:
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2154,16 +2221,36 @@ def run_part_p3_c_knowledge_update_commit(
                 f"NewSessRec: OFF={np.mean([r['new_sess_recalled_off'] for r in records])*100:.1f}% "
                 f"ON={np.mean([r['new_sess_recalled_on'] for r in records])*100:.1f}% | "
                 f"Tok-F1: Stale={np.mean([r['token_f1']['stale_cached_rag'] for r in records])*100:.1f}% -> "
-                f"KV(OFF)={np.mean([r['token_f1']['lvm_kv_commit_vec_off'] for r in records])*100:.1f}% -> "
-                f"KV(ON)={np.mean([r['token_f1']['lvm_kv_commit_vec_on'] for r in records])*100:.1f}% -> "
-                f"Hybrid={np.mean([r['token_f1']['lvm_hybrid_commit_scale1'] for r in records])*100:.1f}%"
+                f"KV(OFF,unassisted)={np.mean([r['token_f1']['lvm_kv_commit_vec_off'] for r in records])*100:.1f}% -> "
+                f"KV(ON,unassisted)={np.mean([r['token_f1']['lvm_kv_commit_vec_on'] for r in records])*100:.1f}% | "
+                f"Hybrid(ctrl-trie)={np.mean([r['token_f1']['lvm_hybrid_commit_scale1'] for r in records])*100:.1f}%"
             )
 
+    n_trie_injected = sum(
+        1
+        for r in records
+        if r.get(
+            "trie_target_injected",
+            1 <= len(str(r.get("gold_answer", "")).strip()) <= 48
+            and str(r.get("gold_answer", "")).strip().lower() not in {"yes", "no", "yes.", "no."},
+        )
+    )
     summary = {
         "n_edited_questions": len(records),
+        "n_trie_target_injected": int(n_trie_injected),
         "epoch_invalidations": int(invalidations),
         "new_session_recall_vec_off": float(np.mean([r["new_sess_recalled_off"] for r in records])),
         "new_session_recall_vec_on": float(np.mean([r["new_sess_recalled_on"] for r in records])),
+        "evaluation_protocol": {
+            "unassisted_post_commit_systems": ["lvm_kv_commit_vec_off", "lvm_kv_commit_vec_on"],
+            "controlled_target_override_systems": ["lvm_hybrid_commit_scale1"],
+            "controlled_override_note": (
+                "lvm_hybrid_commit_scale1 injects the supplied concise updated target string "
+                "(<=48 chars, excluding yes/no) into PrefixTrieACCUM to isolate ACCUM_TRIE "
+                "logit-override fidelity; lvm_kv_commit_vec_off and lvm_kv_commit_vec_on use "
+                "zero target injection."
+            ),
+        },
         "token_f1": {
             k: float(np.mean([r["token_f1"][k] for r in records]))
             for k in ("stale_cached_rag", "lvm_kv_commit_vec_off", "lvm_kv_commit_vec_on", "lvm_hybrid_commit_scale1")
@@ -2355,7 +2442,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-gen", action="store_true", help="Run only P3-A1 retrieval + embedding cache")
     p.add_argument("--judge-only", action="store_true", help="Only run official judge on saved checkpoints")
     p.add_argument("--only-parts", type=str, default="all", help="Comma-separated: all, p3_b, p3_a2, p3_c")
-    p.add_argument("--out", type=Path, default=Path(os.environ.get("LVM_OUT_PATH", str(DEFAULT_OUT_PATH))))
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Results JSON path (defaults to model-scoped path under .benchmarks/results/ or LVM_OUT_PATH)",
+    )
+    p.add_argument(
+        "--overwrite-checkpoints",
+        action="store_true",
+        help="Remove existing checkpoints at --out before running",
+    )
     return p.parse_args()
 
 
@@ -2364,19 +2461,46 @@ def main() -> None:
     args = parse_args()
     t0 = time.perf_counter()
 
+    gguf_path = args.gguf_path or os.environ.get("LVM_GGUF_PATH")
+    resolved_model_id = (
+        Path(gguf_path).name
+        if gguf_path
+        else os.environ.get("LVM_GEMMA4_MODEL", DEFAULT_GEMMA4_MODEL_ID)
+    )
+    if args.out is not None:
+        out_path = args.out
+    elif os.environ.get("LVM_OUT_PATH"):
+        out_path = Path(os.environ["LVM_OUT_PATH"])
+    elif args.skip_gen:
+        out_path = DEFAULT_OUT_PATH
+    else:
+        out_path = default_p3_out_path(resolved_model_id)
+    args.out = out_path
+
     data = ensure_longmemeval_data(args.data_path, allow_download=args.download)
     ordered, splits = build_nested_evaluation_order(data, seed=args.seed)
     eval_items = ordered[: min(args.n_gen, len(ordered))]
 
     print(
         f"Loaded LongMemEval-S ({len(data)}q: {sum(not is_abstention_item(d) for d in data)} ans + "
-        f"{sum(is_abstention_item(d) for d in data)} _abs) | P3-A2={len(eval_items)}q, P3-C={args.n_commit}q"
+        f"{sum(is_abstention_item(d) for d in data)} _abs) | Model={resolved_model_id} | "
+        f"P3-A2={len(eval_items)}q, P3-C={args.n_commit}q | Out={args.out}"
     )
 
     ckpt_a2 = args.out.with_suffix(".p3a2_records.jsonl")
     ckpt_c = args.out.with_suffix(".p3c_records.jsonl")
     ckpt_llm_emb = args.out.with_suffix(".llm_emb.pt")
     hyp_dir = args.out.with_suffix(".hypotheses")
+    if args.overwrite_checkpoints and not args.judge_only:
+        for p_rm in (
+            ckpt_a2,
+            ckpt_c,
+            ckpt_llm_emb,
+            args.out.with_suffix(".judge_a2.jsonl"),
+            args.out.with_suffix(".judge_c.jsonl"),
+        ):
+            if p_rm.exists():
+                p_rm.unlink()
 
     if args.judge_only:
         if not args.out.exists():
@@ -2499,13 +2623,19 @@ def main() -> None:
                     llm_cache,
                     ckpt_records_path=ckpt_a2,
                     hyp_dir=hyp_dir,
+                    model_id=model_id,
                 )
                 payload["p3_a2_generation"] = p3_a2
 
             c_recs: list[dict[str, Any]] = []
             if "p3_c" in parts:
                 p3_c, c_recs = run_part_p3_c_knowledge_update_commit(
-                    runner, data, embedder, n_commit=args.n_commit, ckpt_path=ckpt_c
+                    runner,
+                    data,
+                    embedder,
+                    n_commit=args.n_commit,
+                    ckpt_path=ckpt_c,
+                    model_id=model_id,
                 )
                 payload["p3_c_commit_edits"] = p3_c
 

@@ -60,6 +60,13 @@ DEFAULT_OPENAI_MODEL = "gpt-4o-2024-08-06"
 DEFAULT_OPENAI_JUDGE = "gpt-4o-2024-08-06"
 DEFAULT_OUT_PATH = Path(".benchmarks/results/longmemeval_openai_results.json")
 
+
+def default_openai_out_path(model_id: str, judge_model_id: str) -> Path:
+    """Return a model- and judge-scoped default output/checkpoint path."""
+    m_slug = lme.slugify_model_id(model_id)
+    j_slug = lme.slugify_model_id(judge_model_id)
+    return lme.REPO_ROOT / ".benchmarks" / "results" / f"longmemeval_openai_{m_slug}__judge_{j_slug}_results.json"
+
 # Public list prices ($ / 1M tokens) for rough local cost telemetry only.
 _APPROX_PRICES_PER_M: dict[str, tuple[float, float, float]] = {
     # model_prefix: (input_usd, cached_input_usd, output_usd)
@@ -501,14 +508,12 @@ def stage3_generate_qa_answers(
     print(f"[Stage 3] OpenAI Frontier LongMemEval-S QA ({model}, N={len(eval_items)}, 6 systems)")
     print("=" * 78)
 
-    done_by_qid: dict[str, dict[str, Any]] = {}
-    if ckpt_path.exists():
-        for ln in ckpt_path.read_text(encoding="utf-8").splitlines():
-            if ln.strip():
-                rec = json.loads(ln)
-                done_by_qid[str(rec["question_id"])] = rec
-        if done_by_qid:
-            print(f"  Resuming from {len(done_by_qid)} checkpointed questions in {ckpt_path}")
+    done_by_qid: dict[str, dict[str, Any]] = lme.load_verified_jsonl_checkpoint(
+        ckpt_path,
+        expected_metadata={"qa_model_id": model, "max_tokens": int(max_tokens)},
+    )
+    if done_by_qid:
+        print(f"  Resuming from {len(done_by_qid)} checkpointed questions in {ckpt_path}")
 
     todo_items = [it for it in eval_items if str(it["question_id"]) not in done_by_qid]
     t0 = time.perf_counter()
@@ -590,6 +595,8 @@ def stage3_generate_qa_answers(
 
         rec: dict[str, Any] = {
             "question_id": qid,
+            "qa_model_id": model,
+            "max_tokens": int(max_tokens),
             "question_type": qt,
             "is_abs": is_abs,
             "question_date": q_date,
@@ -698,20 +705,24 @@ def stage4_official_openai_judge(
     *,
     judge_ckpt_path: Path,
     workers: int,
+    expected_qa_model_id: str | None = None,
 ) -> dict[str, Any]:
     """Concurrently grade all records using verbatim official LongMemEval evaluate_qa.py prompts."""
     print("\n" + "=" * 78)
     print(f"[Stage 4] Official LongMemEval Judge ({judge_model}, {len(records)}q x {len(system_keys)} sys)")
     print("=" * 78)
 
-    cache: dict[tuple[str, str], bool] = {}
-    if judge_ckpt_path.exists():
-        for ln in judge_ckpt_path.read_text(encoding="utf-8").splitlines():
-            if ln.strip():
-                row = json.loads(ln)
-                cache[(str(row["question_id"]), str(row["system"]))] = bool(row["correct"])
-        if cache:
-            print(f"  Loaded {len(cache)} cached judge verdicts from {judge_ckpt_path}")
+    loaded_judge = lme.load_verified_jsonl_checkpoint(
+        judge_ckpt_path,
+        expected_metadata={
+            "judge_model_id": judge_model,
+            "qa_model_id": expected_qa_model_id,
+        },
+        key_fn=lambda row: (str(row["question_id"]), str(row["system"])),
+    )
+    cache: dict[tuple[str, str], bool] = {k: bool(v["correct"]) for k, v in loaded_judge.items()}
+    if cache:
+        print(f"  Loaded {len(cache)} cached judge verdicts from {judge_ckpt_path}")
 
     # Deduplicate unique (qid, hypothesis_text) pairs to avoid duplicate API calls
     resp_verdict: dict[tuple[str, str], bool] = {}
@@ -770,7 +781,15 @@ def stage4_official_openai_judge(
                     continue
                 v = resp_verdict[(qid, str(r["preds"][sk]))]
                 cache[(qid, sk)] = v
-                fh.write(json.dumps({"question_id": qid, "system": sk, "correct": v}) + "\n")
+                verdict_row: dict[str, Any] = {
+                    "question_id": qid,
+                    "system": sk,
+                    "correct": v,
+                    "judge_model_id": judge_model,
+                }
+                if expected_qa_model_id is not None:
+                    verdict_row["qa_model_id"] = expected_qa_model_id
+                fh.write(json.dumps(verdict_row) + "\n")
 
     out: dict[str, Any] = {}
     for sk in system_keys:
@@ -823,7 +842,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-gen", type=int, default=500)
     p.add_argument("--max-tokens", type=int, default=128)
     p.add_argument("--workers", type=int, default=16)
-    p.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Results JSON path (defaults to model- and judge-scoped path under .benchmarks/results/)",
+    )
+    p.add_argument(
+        "--overwrite-checkpoints",
+        action="store_true",
+        help="Remove existing QA and judge checkpoints at --out before running",
+    )
     return p.parse_args()
 
 
@@ -831,6 +860,8 @@ def main() -> None:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     args = parse_args()
     t0 = time.perf_counter()
+    if args.out is None:
+        args.out = default_openai_out_path(args.model, args.judge_model)
 
     data = lme.ensure_longmemeval_data(args.data_path, allow_download=False)
     ordered, _ = lme.build_nested_evaluation_order(data, seed=args.seed)
@@ -838,7 +869,7 @@ def main() -> None:
 
     print(
         f"Loaded LongMemEval-S ({len(data)}q) | Model={args.model} | Judge={args.judge_model} | "
-        f"N={len(eval_items)} | workers={args.workers}"
+        f"N={len(eval_items)} | workers={args.workers} | Out={args.out}"
     )
 
     embedder = lme.CachedDenseEmbedder(args.embed_model, args.emb_cache)
@@ -851,6 +882,10 @@ def main() -> None:
     ckpt_a2 = args.out.with_suffix(".p3a2_records.jsonl")
     ckpt_judge = args.out.with_suffix(".judge_a2.jsonl")
     hyp_dir = args.out.with_suffix(".hypotheses")
+    if args.overwrite_checkpoints:
+        for p_rm in (ckpt_a2, ckpt_judge):
+            if p_rm.exists():
+                p_rm.unlink()
 
     coi_subq = stage1_compile_coi_subqueries(
         client, args.model, eval_items, ckpt_path=ckpt_coi, workers=args.workers
@@ -878,6 +913,7 @@ def main() -> None:
         sys_keys,
         judge_ckpt_path=ckpt_judge,
         workers=args.workers,
+        expected_qa_model_id=args.model,
     )
 
     payload: dict[str, Any] = {
