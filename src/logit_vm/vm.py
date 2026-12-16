@@ -262,7 +262,8 @@ class LogitVM:
             pred_name = str(inst.params["predicate"])
             if pred_name not in self.predicates:
                 raise LVMExecutionError(f"Unknown FILTER predicate {pred_name!r}")
-            state.registers[inst.dst] = relation_filter(rel, self.predicates[pred_name])
+            with self.execution_scope(state):
+                state.registers[inst.dst] = relation_filter(rel, self.predicates[pred_name])
 
         elif op is OpCode.UNION:
             if not inst.dst:
@@ -297,7 +298,8 @@ class LogitVM:
             pred_name = str(inst.params["predicate"])
             if pred_name not in self.predicates:
                 raise LVMExecutionError(f"Unknown JOIN predicate {pred_name!r}")
-            state.registers[inst.dst] = relation_join(r1, r2, self.predicates[pred_name])
+            with self.execution_scope(state):
+                state.registers[inst.dst] = relation_join(r1, r2, self.predicates[pred_name])
 
         elif op is OpCode.PROJECT:
             if not inst.dst:
@@ -308,9 +310,10 @@ class LogitVM:
             if proj_name is not None:
                 if str(proj_name) not in self.projections:
                     raise LVMExecutionError(f"Unknown projection {proj_name!r}")
-                state.registers[inst.dst] = relation_project(
-                    rel, self.projections[str(proj_name)], mode=mode
-                )
+                with self.execution_scope(state):
+                    state.registers[inst.dst] = relation_project(
+                        rel, self.projections[str(proj_name)], mode=mode
+                    )
             else:
                 table = inst.params.get("table")
                 fld = inst.params.get("field")
@@ -449,13 +452,14 @@ class LogitVM:
             if kernel_name not in self.accum_kernels:
                 raise LVMExecutionError(f"Unknown ACCUM projection kernel {kernel_name!r}")
             domain = self.output_domain if self.output_domain else tuple(rel.support())
-            delta = accum_sparse(
-                rel,
-                self.accum_kernels[kernel_name],
-                domain,
-                mode=SemiringMode.MAX_PLUS,
-                max_magnitude=inst.params.get("max_magnitude"),
-            )
+            with self.execution_scope(state):
+                delta = accum_sparse(
+                    rel,
+                    self.accum_kernels[kernel_name],
+                    domain,
+                    mode=SemiringMode.MAX_PLUS,
+                    max_magnitude=inst.params.get("max_magnitude"),
+                )
             for y, dv in delta.items():
                 if not math.isfinite(dv):
                     raise LVMTypeError(f"ACCUM produced non-finite delta {dv!r} for {y!r}")
@@ -481,16 +485,17 @@ class LogitVM:
                 pi_ans = ver_obj.pi_ans
                 omega_col = ver_obj.omega_col
                 deadzone_eta = ver_obj.deadzone_eta
-            state.episode = PrefixTrieACCUM.from_relation(
-                rel,
-                self.tokenizer,
-                surface_forms=self.surface_forms,
-                epoch=state.epoch if state.speculative else self.backend.epoch,
-                max_boost=inst.params.get("max_boost"),
-                pi_ans=pi_ans,
-                omega_col=omega_col,
-                deadzone_eta=deadzone_eta,
-            )
+            with self.execution_scope(state):
+                state.episode = PrefixTrieACCUM.from_relation(
+                    rel,
+                    self.tokenizer,
+                    surface_forms=self.surface_forms,
+                    epoch=state.epoch if state.speculative else self.backend.epoch,
+                    max_boost=inst.params.get("max_boost"),
+                    pi_ans=pi_ans,
+                    omega_col=omega_col,
+                    deadzone_eta=deadzone_eta,
+                )
 
         elif op is OpCode.WRITE:
             delta = inst.params["delta"]

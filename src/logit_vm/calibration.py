@@ -577,6 +577,22 @@ class EpochStats:
             query_calibrations=dict(self.query_calibrations),
         )
 
+    def restore_from(self, other: EpochStats) -> None:
+        """Copy all fields in-place from `other`, preserving this object's identity."""
+        self.epoch = other.epoch
+        self.table_doc_counts.clear()
+        self.table_doc_counts.update(other.table_doc_counts)
+        self.table_default_rates.clear()
+        self.table_default_rates.update(other.table_default_rates)
+        self.table_default_counts.clear()
+        self.table_default_counts.update(other.table_default_counts)
+        self.relation_mean_fanouts.clear()
+        self.relation_mean_fanouts.update(other.relation_mean_fanouts)
+        self.scoring_params.clear()
+        self.scoring_params.update({k: dict(v) for k, v in other.scoring_params.items()})
+        self.query_calibrations.clear()
+        self.query_calibrations.update(other.query_calibrations)
+
     def advance_epoch(self, affected_tables: Sequence[str] | None = None) -> int:
         """Advance transaction epoch tau -> tau + 1 and invalidate drifted caches."""
         self.epoch += 1
@@ -585,9 +601,8 @@ class EpochStats:
             self.scoring_params.clear()
         else:
             affected = set(affected_tables)
-            self.query_calibrations = {
-                k: v for k, v in self.query_calibrations.items() if k[0] not in affected
-            }
+            for k in [k for k in self.query_calibrations if k[0] in affected]:
+                del self.query_calibrations[k]
             for tbl in affected:
                 self.scoring_params.pop(tbl, None)
         return self.epoch

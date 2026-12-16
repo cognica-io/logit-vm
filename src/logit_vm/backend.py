@@ -593,31 +593,28 @@ class UQABackend:
             finally:
                 self._tx_depth -= 1
 
-    def _snapshot_python_state(
+    def _snapshot_caches(
         self,
     ) -> tuple[
-        EpochStats,
         dict[str, int],
         dict[tuple[str, str], tuple[tuple[float, ...], dict[int, float]]],
         dict[tuple[str, str, int], tuple[float, ...]],
     ]:
         return (
-            self._stats.copy(),
             dict(self._term_df_counts),
             {k: (v[0], dict(v[1])) for k, v in self._last_vector_scores.items()},
             dict(self._witness_vectors),
         )
 
-    def _restore_python_state(
+    def _restore_caches(
         self,
         snap: tuple[
-            EpochStats,
             dict[str, int],
             dict[tuple[str, str], tuple[tuple[float, ...], dict[int, float]]],
             dict[tuple[str, str, int], tuple[float, ...]],
         ],
     ) -> None:
-        self._stats, self._term_df_counts, self._last_vector_scores, self._witness_vectors = snap
+        self._term_df_counts, self._last_vector_scores, self._witness_vectors = snap
 
     @contextmanager
     def speculative_overlay(
@@ -627,13 +624,15 @@ class UQABackend:
 
         Guarantees that speculative search branches (e.g., A* / Greedy compilation or direct
         `VMState.fork()` branches) see their own committed writes without ever mutating the
-        live database, epoch counter, calibration stats, or caches.
+        live database, epoch counter, existing `db.stats` object references, or caches.
         """
-        saved = self._snapshot_python_state()
+        live_stats = self._stats
+        saved_caches = self._snapshot_caches()
         if self._tx_depth == 0:
             self._engine.sql("BEGIN")
             self._tx_depth += 1
             try:
+                self._stats = live_stats.copy()
                 for batch in staged_commits:
                     if batch:
                         self.apply_commit(batch)
@@ -643,13 +642,15 @@ class UQABackend:
                     self._engine.sql("ROLLBACK")
                 finally:
                     self._tx_depth -= 1
-                    self._restore_python_state(saved)
+                    self._stats = live_stats
+                    self._restore_caches(saved_caches)
         else:
             self._savepoint_seq += 1
             sp = f"lvm_spec_{self._savepoint_seq}"
             self._engine.sql(f"SAVEPOINT {sp}")
             self._tx_depth += 1
             try:
+                self._stats = live_stats.copy()
                 for batch in staged_commits:
                     if batch:
                         self.apply_commit(batch)
@@ -660,7 +661,8 @@ class UQABackend:
                     self._engine.sql(f"RELEASE SAVEPOINT {sp}")
                 finally:
                     self._tx_depth -= 1
-                    self._restore_python_state(saved)
+                    self._stats = live_stats
+                    self._restore_caches(saved_caches)
 
     def apply_commit(self, deltas: Sequence[WriteDelta]) -> int:
         """Atomically apply buffered WriteDeltas, advance epoch tau -> tau + 1, and invalidate T_tau (§8.2).
@@ -781,12 +783,18 @@ class UQABackend:
         non_empty = [tuple(b) for b in batches if b]
         if not non_empty:
             return self._stats.epoch
-        saved = self._snapshot_python_state()
+        live_stats = self._stats
+        saved_caches = self._snapshot_caches()
+        scratch_stats = live_stats.copy()
         try:
+            self._stats = scratch_stats
             with self._engine_transaction():
                 for batch in non_empty:
                     self.apply_commit(batch)
         except BaseException:
-            self._restore_python_state(saved)
+            self._stats = live_stats
+            self._restore_caches(saved_caches)
             raise
+        live_stats.restore_from(scratch_stats)
+        self._stats = live_stats
         return self._stats.epoch

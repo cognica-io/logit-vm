@@ -719,3 +719,84 @@ def test_vm_state_fork_isolates_branch_local_commits_and_reads() -> None:
             vm.commit_speculative(b2)
 
 
+def test_speculative_rollback_preserves_existing_stats_reference_and_custom_callbacks_see_branch_data() -> None:
+    """Follow-up regression: pre-saved db.stats stays unmutated, and custom callbacks see branch writes."""
+    tok = SimpleTokenizer([" Hyperion", " missing"])
+    with UQABackend() as db:
+        db.create_document_table("docs", ["body"])
+        stats_ref = db.stats
+        doc_counts_ref = stats_ref.table_doc_counts
+        assert stats_ref.epoch == 0 and doc_counts_ref["docs"] == 0
+
+        def db_lookup_projection(doc_id: int) -> str:
+            doc = db.get_witness_document("docs", int(doc_id))
+            return str(doc["label"]) if doc is not None else "missing"
+
+        def db_lookup_filter(doc_id: int) -> bool:
+            doc = db.get_witness_document("docs", int(doc_id))
+            return doc is not None and doc.get("label") == "Hyperion"
+
+        def db_lookup_surface_forms(entity: str) -> tuple[str, ...]:
+            # Confirms ACCUM_TRIE surface_forms also executes inside branch overlay
+            return (f" {entity}",) if db.stats.epoch >= 1 else (" missing",)
+
+        vm = LogitVM(
+            db,
+            type_context=db.build_type_context(),
+            tokenizer=tok,
+            surface_forms=db_lookup_surface_forms,
+            predicates={"is_hyperion": db_lookup_filter},
+            projections={"lookup_label": db_lookup_projection},
+        )
+
+        # Speculative branch writes + commits doc 1, then runs FILTER, custom PROJECT, and ACCUM_TRIE
+        branch = vm.initial_state().fork()
+        vm.step(
+            branch,
+            Instruction.write(
+                WriteDelta(WriteOp.INSERT, "docs", 1, {"body": "hyperion beacon", "label": "Hyperion"})
+            ),
+        )
+        vm.step(branch, Instruction.commit())
+        vm.step(branch, Instruction.load_symbol("q", "hyperion"))
+        vm.step(branch, Instruction.seek_term("r0", "q", table="docs", field="body"))
+        vm.step(branch, Instruction.filter_rel("r_f", "r0", predicate_name="is_hyperion"))
+        vm.step(branch, Instruction.calibrate_bool("r_ev", "r_f", gamma=5.0))
+        vm.step(branch, Instruction.project("r_p", "r_ev", projection_name="lookup_label"))
+        vm.step(branch, Instruction.accum_trie("r_p", max_boost=10.0))
+
+        # Custom FILTER, custom PROJECT, and ACCUM_TRIE surface_forms ALL saw branch-local doc 1!
+        assert 1 in branch.registers["r_f"]
+        assert "Hyperion" in branch.registers["r_p"]
+        assert "missing" not in branch.registers["r_p"]
+        assert branch.episode is not None
+        omega_step0 = branch.episode.sparse_omega_at_step(slot_triggered=True)
+        assert tok.token_to_id(" Hyperion") in omega_step0
+
+        # Pre-saved db.stats reference & db.stats itself MUST keep identity and remain at epoch 0 / count 0
+        assert db.stats is stats_ref
+        assert stats_ref.epoch == 0
+        assert stats_ref.table_doc_counts is doc_counts_ref
+        assert stats_ref.table_doc_counts["docs"] == 0
+        assert db.engine.document_count("docs") == 0
+
+        # Failed multi-batch commit also preserves stats_ref identity and values
+        with pytest.raises(LVMExecutionError):
+            db.apply_commit_batches(
+                [
+                    (WriteDelta(WriteOp.INSERT, "docs", 1, {"body": "temp"}),),
+                    (WriteDelta(WriteOp.INSERT, "nonexistent_table", 2, {"body": "boom"}),),
+                ]
+            )
+        assert db.stats is stats_ref
+        assert stats_ref.epoch == 0
+        assert stats_ref.table_doc_counts["docs"] == 0
+
+        # Committing the selected branch updates the SAME stats_ref in-place
+        vm.commit_speculative(branch)
+        assert db.stats is stats_ref
+        assert stats_ref.epoch == 1
+        assert stats_ref.table_doc_counts["docs"] == 1
+
+
+
