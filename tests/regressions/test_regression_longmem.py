@@ -285,3 +285,92 @@ def test_same_gguf_via_different_paths_reuses_runner(tmp_path, monkeypatch):
     assert loads == 1
     payload = json.loads(out.read_text())
     assert payload["judge_model_id"] == payload["model_id"]
+
+
+def test_openai_client_fails_fast_on_quota_exhaustion_and_aborts_subsequent_calls(monkeypatch):
+    """Permanent 429 quota errors must not retry or issue subsequent requests."""
+    import io
+    import urllib.error
+    from email.message import Message
+
+    calls = 0
+    waits: list[float] = []
+
+    def fake_urlopen(req, timeout=None):
+        nonlocal calls
+        calls += 1
+        body = json.dumps(
+            {"error": {"type": "insufficient_quota", "code": "credit_balance_exhausted", "message": "no credits"}}
+        ).encode("utf-8")
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", Message(), io.BytesIO(body))
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", fake_urlopen)
+    client = api.OpenAIChatClient(api_key="test-key", max_retries=5)
+    orig_wait = client._abort.wait
+    monkeypatch.setattr(client._abort, "wait", lambda t: (waits.append(t), orig_wait(0.0))[1])
+
+    with pytest.raises(RuntimeError, match="credit_balance_exhausted"):
+        client.chat("gpt-4.1-mini", [{"role": "user", "content": "hi"}])
+    with pytest.raises(RuntimeError, match="credit_balance_exhausted"):
+        client.chat("gpt-4.1-mini", [{"role": "user", "content": "again"}])
+
+    assert calls == 1
+    assert waits == []
+
+
+def test_openai_client_retries_transient_rate_limit(monkeypatch):
+    """Transient 429 rate-limit responses should still retry and succeed."""
+    import io
+    import urllib.error
+    from email.message import Message
+
+    calls = 0
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            body = json.dumps({"error": {"code": "rate_limit_exceeded", "message": "slow down"}}).encode("utf-8")
+            hdrs = Message()
+            hdrs["Retry-After"] = "0"
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(body))
+        return _Resp(json.dumps({"choices": [{"message": {"content": "ok"}}], "usage": {}}).encode("utf-8"))
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", fake_urlopen)
+    client = api.OpenAIChatClient(api_key="test-key", max_retries=3)
+    text, _ = client.chat("gpt-4.1-mini", [{"role": "user", "content": "hi"}])
+    assert text == "ok"
+    assert calls == 2
+
+
+def test_distillation_cancels_remaining_futures_on_fatal_quota_error(tmp_path):
+    """When one worker hits a fatal error, stage1 must cancel queued sessions instead of running all."""
+    calls = 0
+
+    class _FailClient:
+        def chat(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("OpenAI fatal HTTP 429: insufficient_quota")
+
+        def usage_summary(self):
+            return {}
+
+    items = []
+    for i in range(50):
+        rec = _sample(f"q{i}")
+        rec["haystack_sessions"] = [[{"role": "user", "content": f"unique fact {i}"}]]
+        items.append(rec)
+
+    with pytest.raises(RuntimeError, match="insufficient_quota"):
+        distilled.stage1_distill_unique_sessions(
+            _FailClient(), "gpt-4.1-mini", items, cache_path=tmp_path / "distill.jsonl", workers=1
+        )
+    assert calls < 10

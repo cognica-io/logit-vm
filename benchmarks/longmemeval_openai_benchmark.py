@@ -93,6 +93,36 @@ def _estimate_cost_usd(
     return (uncached * in_p + cached_tokens * cached_p + completion_tokens * out_p) / 1_000_000.0
 
 
+_FATAL_OPENAI_ERROR_CODES = frozenset(
+    {
+        "insufficient_quota",
+        "credit_balance_exhausted",
+        "billing_hard_limit_reached",
+        "account_deactivated",
+        "invalid_api_key",
+    }
+)
+
+
+def _is_fatal_openai_http_error(code: int, err_body: str) -> bool:
+    """Return True for permanent quota/billing/auth errors that must never be retried."""
+    if code in (401, 403):
+        return True
+    try:
+        parsed = json.loads(err_body)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            if str(err.get("code") or "").lower() in _FATAL_OPENAI_ERROR_CODES:
+                return True
+            if str(err.get("type") or "").lower() in _FATAL_OPENAI_ERROR_CODES:
+                return True
+    lower = err_body.lower()
+    return any(tok in lower for tok in _FATAL_OPENAI_ERROR_CODES)
+
+
 class OpenAIChatClient:
     """Thread-safe minimal OpenAI Chat Completions client using stdlib urllib."""
 
@@ -112,7 +142,26 @@ class OpenAIChatClient:
         self._timeout_s = timeout_s
         self._max_retries = max_retries
         self._lock = threading.Lock()
+        self._abort = threading.Event()
+        self._fatal_error: RuntimeError | None = None
         self._usage: dict[str, dict[str, Any]] = {}
+
+    def _raise_if_aborted(self) -> None:
+        if self._abort.is_set():
+            with self._lock:
+                err = self._fatal_error
+            if err is not None:
+                raise err
+
+    def _trip_fatal(self, message: str, cause: BaseException | None = None) -> RuntimeError:
+        with self._lock:
+            if self._fatal_error is None:
+                self._fatal_error = RuntimeError(message)
+            err = self._fatal_error
+        self._abort.set()
+        if cause is not None and err.__cause__ is None:
+            err.__cause__ = cause
+        return err
 
     def _record_usage(
         self,
@@ -195,6 +244,7 @@ class OpenAIChatClient:
 
         last_err: Exception | None = None
         for attempt in range(self._max_retries):
+            self._raise_if_aborted()
             t0 = time.perf_counter()
             req = urllib.request.Request(
                 self._endpoint, data=payload_bytes, headers=headers, method="POST"
@@ -215,7 +265,11 @@ class OpenAIChatClient:
                 last_err = exc
                 err_body = ""
                 with contextlib.suppress(Exception):
-                    err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+                    err_body = exc.read().decode("utf-8", errors="ignore")[:600]
+                if _is_fatal_openai_http_error(exc.code, err_body):
+                    raise self._trip_fatal(
+                        f"OpenAI fatal HTTP {exc.code}: {err_body}", exc
+                    ) from exc
                 if exc.code in (429, 500, 502, 503, 504):
                     retry_after = exc.headers.get("Retry-After") if exc.headers else None
                     sleep_s = (
@@ -223,17 +277,20 @@ class OpenAIChatClient:
                         if retry_after and retry_after.replace(".", "", 1).isdigit()
                         else min(30.0, (1.5**attempt) + random.uniform(0.1, 0.8))
                     )
-                    time.sleep(sleep_s)
+                    if self._abort.wait(sleep_s):
+                        self._raise_if_aborted()
                     continue
                 raise RuntimeError(f"OpenAI HTTP {exc.code}: {err_body}") from exc
             except urllib.error.URLError as exc:
                 last_err = exc
                 if "nodename nor servname" in str(exc.reason) and attempt >= 2:
                     raise RuntimeError(f"Network unreachable: {exc}") from exc
-                time.sleep(min(20.0, (1.5**attempt) + random.uniform(0.1, 0.8)))
+                if self._abort.wait(min(20.0, (1.5**attempt) + random.uniform(0.1, 0.8))):
+                    self._raise_if_aborted()
             except Exception as exc:
                 last_err = exc
-                time.sleep(min(20.0, (1.5**attempt) + random.uniform(0.1, 0.8)))
+                if self._abort.wait(min(20.0, (1.5**attempt) + random.uniform(0.1, 0.8))):
+                    self._raise_if_aborted()
         raise RuntimeError(f"OpenAI call failed after {self._max_retries} retries: {last_err}")
 
 
@@ -319,11 +376,16 @@ def stage1_compile_coi_subqueries(
     if todo:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [pool.submit(_run_one, pair) for pair in todo]
-            for done, fut in enumerate(as_completed(futs), 1):
-                qid, sqs, lat_ms = fut.result()
-                cached[qid].update(subqueries=sqs, latency_ms=lat_ms)
-                if done % 50 == 0 or done == len(todo):
-                    print(f"  [CoI {done:3d}/{len(todo)}] ({time.perf_counter() - t0:.1f}s)")
+            try:
+                for done, fut in enumerate(as_completed(futs), 1):
+                    qid, sqs, lat_ms = fut.result()
+                    cached[qid].update(subqueries=sqs, latency_ms=lat_ms)
+                    if done % 50 == 0 or done == len(todo):
+                        print(f"  [CoI {done:3d}/{len(todo)}] ({time.perf_counter() - t0:.1f}s)")
+            except BaseException:
+                for f in futs:
+                    f.cancel()
+                raise
 
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
     ckpt_path.write_text(json.dumps(cached, indent=2), encoding="utf-8")
@@ -671,19 +733,24 @@ def stage3_generate_qa_answers(
         q_workers = max(1, workers)
         with ThreadPoolExecutor(max_workers=q_workers) as pool:
             futs = [pool.submit(_process_question, it) for it in todo_items]
-            for done, fut in enumerate(as_completed(futs), 1):
-                _ = fut.result()
-                if done % 25 == 0 or done == len(todo_items):
-                    total_now = len(done_by_qid)
-                    ans_now = [r for r in done_by_qid.values() if not r["is_abs"]]
-                    f_bm = float(np.mean([r["token_f1"]["bm25_cold_rag"] for r in ans_now])) * 100
-                    f_off = float(np.mean([r["token_f1"]["lvm_text_coi_kv"] for r in ans_now])) * 100
-                    f_on = float(np.mean([r["token_f1"]["lvm_hybrid_coi_kv"] for r in ans_now])) * 100
-                    f_or = float(np.mean([r["token_f1"]["oracle_gold_kv"] for r in ans_now])) * 100
-                    print(
-                        f"  [QA {total_now:3d}/{len(eval_items)}] ({time.perf_counter() - t0:.0f}s) | "
-                        f"Ans Tok-F1: BM25={f_bm:.1f}% | OFF={f_off:.1f}% | ON+CoI={f_on:.1f}% | Orc={f_or:.1f}%"
-                    )
+            try:
+                for done, fut in enumerate(as_completed(futs), 1):
+                    _ = fut.result()
+                    if done % 25 == 0 or done == len(todo_items):
+                        total_now = len(done_by_qid)
+                        ans_now = [r for r in done_by_qid.values() if not r["is_abs"]]
+                        f_bm = float(np.mean([r["token_f1"]["bm25_cold_rag"] for r in ans_now])) * 100
+                        f_off = float(np.mean([r["token_f1"]["lvm_text_coi_kv"] for r in ans_now])) * 100
+                        f_on = float(np.mean([r["token_f1"]["lvm_hybrid_coi_kv"] for r in ans_now])) * 100
+                        f_or = float(np.mean([r["token_f1"]["oracle_gold_kv"] for r in ans_now])) * 100
+                        print(
+                            f"  [QA {total_now:3d}/{len(eval_items)}] ({time.perf_counter() - t0:.0f}s) | "
+                            f"Ans Tok-F1: BM25={f_bm:.1f}% | OFF={f_off:.1f}% | ON+CoI={f_on:.1f}% | Orc={f_or:.1f}%"
+                        )
+            except BaseException:
+                for f in futs:
+                    f.cancel()
+                raise
 
     records = [done_by_qid[str(it["question_id"])] for it in eval_items]
 
@@ -771,11 +838,16 @@ def stage4_official_openai_judge(
     if unique_jobs:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [pool.submit(_judge_one, k, m) for k, m in unique_jobs.items()]
-            for done, fut in enumerate(as_completed(futs), 1):
-                key, verdict = fut.result()
-                resp_verdict[key] = verdict
-                if done % 200 == 0 or done == len(unique_jobs):
-                    print(f"  [Judge {done:4d}/{len(unique_jobs)}] ({time.perf_counter() - t0:.1f}s)")
+            try:
+                for done, fut in enumerate(as_completed(futs), 1):
+                    key, verdict = fut.result()
+                    resp_verdict[key] = verdict
+                    if done % 200 == 0 or done == len(unique_jobs):
+                        print(f"  [Judge {done:4d}/{len(unique_jobs)}] ({time.perf_counter() - t0:.1f}s)")
+            except BaseException:
+                for f in futs:
+                    f.cancel()
+                raise
 
     # Persist all newly filled (qid, system) verdicts cleanly
     judge_ckpt_path.parent.mkdir(parents=True, exist_ok=True)

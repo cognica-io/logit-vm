@@ -301,17 +301,22 @@ def stage1_distill_unique_sessions(
     if todo:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [pool.submit(_distill_one, pair) for pair in todo]
-            for done, fut in enumerate(as_completed(futs), 1):
-                _ = fut.result()
-                if done % 250 == 0 or done == len(todo):
-                    el = time.perf_counter() - t0
-                    rate = done / max(el, 1e-3)
-                    eta_s = (len(todo) - done) / max(rate, 1e-3)
-                    cost_now = client.usage_summary().get("total_est_cost_usd", 0.0)
-                    print(
-                        f"  [Distill {done:5d}/{len(todo):5d}] ({el:.0f}s, {rate:.1f}/s, ETA {eta_s:.0f}s) "
-                        f"| est_cost=${cost_now:.2f}"
-                    )
+            try:
+                for done, fut in enumerate(as_completed(futs), 1):
+                    _ = fut.result()
+                    if done % 250 == 0 or done == len(todo):
+                        el = time.perf_counter() - t0
+                        rate = done / max(el, 1e-3)
+                        eta_s = (len(todo) - done) / max(rate, 1e-3)
+                        cost_now = client.usage_summary().get("total_est_cost_usd", 0.0)
+                        print(
+                            f"  [Distill {done:5d}/{len(todo):5d}] ({el:.0f}s, {rate:.1f}/s, ETA {eta_s:.0f}s) "
+                            f"| est_cost=${cost_now:.2f}"
+                        )
+            except BaseException:
+                for f in futs:
+                    f.cancel()
+                raise
 
     total_facts = sum(len(cached[h]) for h in needed)
     print(
@@ -993,10 +998,15 @@ def stage4_run_distilled_qa_and_judge(
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futs = [pool.submit(_run_qa, p) for p in prepared]
-                for done, fut in enumerate(as_completed(futs), 1):
-                    _ = fut.result()
-                    if done % 25 == 0 or done == len(prepared):
-                        print(f"  [QA {len(done_by_qid):3d}/{len(eval_items)}] ({time.perf_counter() - t_qa:.0f}s)")
+                try:
+                    for done, fut in enumerate(as_completed(futs), 1):
+                        _ = fut.result()
+                        if done % 25 == 0 or done == len(prepared):
+                            print(f"  [QA {len(done_by_qid):3d}/{len(eval_items)}] ({time.perf_counter() - t_qa:.0f}s)")
+                except BaseException:
+                    for f in futs:
+                        f.cancel()
+                    raise
 
     records = [done_by_qid[str(it["question_id"])] for it in eval_items]
     sys_keys = ["lvm_distilled_facts_only", "lvm_distilled_hybrid", "oracle_gold_full"]
