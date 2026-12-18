@@ -2,7 +2,7 @@
 
 **Logit Virtual Machines: Deterministic Database Execution over Neural Natural Parameters**
 
-> **Paper:** Jaepil Jeong (2026), *Logit Virtual Machines: Deterministic Database Execution over Neural Natural Parameters*, Zenodo. DOI: [10.5281/zenodo.25362991](https://doi.org/10.5281/zenodo.25362991)
+> **Paper:** Jaepil Jeong (2026), *Logit Virtual Machines: Deterministic Database Execution over Neural Natural Parameters*, Zenodo. [[PDF](docs/papers/Logit_Virtual_Machines.pdf)] [[DOI: 10.5281/zenodo.25362991](https://doi.org/10.5281/zenodo.25362991)]
 
 `logit-vm` is a strictly typed Python implementation of **Logit Virtual Machines (LVMs)** over the embedded multimodal [**UQA Engine**](https://github.com/cognica-io/uqa-engine) (`uqa`) and **PyTorch**, with native runners for **Gemma 4** (HuggingFace Transformers and native `llama.cpp` GGUF / Metal GPU) and OpenAI API evaluation harnesses.
 
