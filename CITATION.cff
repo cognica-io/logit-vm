@@ -1,0 +1,42 @@
+cff-version: 1.2.0
+title: "logit-vm"
+message: "If you use this software or refer to this work, please cite the accompanying paper."
+type: software
+version: "0.1.0"
+date-released: "2026-12-18"
+license: AGPL-3.0-only
+repository-code: "https://github.com/cognica-io/logit-vm"
+url: "https://doi.org/10.5281/zenodo.25362991"
+abstract: "Logit Virtual Machines: deterministic database execution over neural natural parameters, implemented over UQA Engine and PyTorch."
+authors:
+  - family-names: Jeong
+    given-names: Jaepil
+    email: jaepil@cognica.io
+    affiliation: "Cognica, Inc."
+keywords:
+  - logit virtual machine
+  - neural databases
+  - retrieval calibration
+  - logit fusion
+  - finite-state decoding
+  - transactional memory
+  - counterfactual learning
+  - max-plus semiring
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25362991"
+    description: "Accompanying paper on Zenodo"
+preferred-citation:
+  type: generic
+  title: "Logit Virtual Machines: Deterministic Database Execution over Neural Natural Parameters"
+  authors:
+    - family-names: Jeong
+      given-names: Jaepil
+      email: jaepil@cognica.io
+      affiliation: "Cognica, Inc."
+  year: 2026
+  month: 12
+  publisher:
+    name: Zenodo
+  doi: "10.5281/zenodo.25362991"
+  url: "https://doi.org/10.5281/zenodo.25362991"
