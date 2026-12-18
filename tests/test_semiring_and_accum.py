@@ -90,7 +90,7 @@ def test_typing_rule_2_3_1_blocks_raw_bool_in_accum_and_calibrate_bool_fixes_it(
     bool_rel = LogitRelation.boolean_embedding(["Mark Zuckerberg"])
     vocab = ["Mark Zuckerberg", "Elon Musk"]
 
-    with pytest.raises(LVMTypeError, match="Typing Rule 2.3.1"):
+    with pytest.raises(LVMTypeError, match="Typing Rule 2.2.1"):
         accum_sparse(bool_rel, canonical_projection, vocab)
 
     cal_rel = calibrate_bool(bool_rel, gamma=4.0)
@@ -137,7 +137,7 @@ def test_typing_constraint_4_3_1_blocks_approx_difference_subtrahend() -> None:
     exact_r = LogitRelation.boolean_embedding([1, 2, 3], evaluator=EvaluatorKind.EXACT)
     approx_s = LogitRelation.boolean_embedding([2], evaluator=EvaluatorKind.EPS_APPROX)
 
-    with pytest.raises(LVMTypeError, match="Typing Constraint 4.3.1"):
+    with pytest.raises(LVMTypeError, match="§4.1 exact-support constraint"):
         relation_difference(exact_r, approx_s)
 
     # Explicit opt-in succeeds and propagates EPS_APPROX
@@ -185,7 +185,7 @@ def test_scale_equivariant_robust_llr_prevents_constant_match_e_null_explosion()
     assert -10.0 < cal1.e_null < 0.0
     assert cal1.max_posterior < 0.06
 
-    # Exact Proposition 3.11 scale equivariance under s' = 7.3 * s
+    # Exact Jeong (2026, Prop. 2.8) scale equivariance under s' = 7.3 * s
     scaled_scores = {k: 7.3 * v for k, v in scores.items()}
     cal2, llr2 = fit_exponential_tilt_llr(
         scaled_scores, corpus_size=100, expected_relevant=1.0, kappa=2.0

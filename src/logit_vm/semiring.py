@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Log semirings and typed logit-valued relations (LVM §2, §4.1–4.7)."""
+"""Log semirings and typed logit-valued relations (LVM §2, §4.1)."""
 
 from __future__ import annotations
 
@@ -22,21 +22,21 @@ NEG_INF: float = -math.inf
 
 
 class RelationKind(str, Enum):
-    """Distinguishes Boolean support relations from calibrated LLR evidence relations (§2.3)."""
+    """Distinguishes Boolean support relations from calibrated LLR evidence relations (§2.2)."""
 
     BOOL = "bool"
     EVIDENCE = "evidence"
 
 
 class EvaluatorKind(str, Enum):
-    """Distinguishes exact physical evaluators from epsilon-approximate ones (§9.1)."""
+    """Distinguishes exact physical evaluators from epsilon-approximate ones (§7.2)."""
 
     EXACT = "exact"
     EPS_APPROX = "eps_approx"
 
 
 class SemiringMode(str, Enum):
-    """Semiring aggregation mode (§2.2).
+    """Semiring aggregation mode (§2.1).
 
     MAX_PLUS is the default retrieval/query semiring (idempotent, sign-preserving,
     immune to corpus multiplicity and cyclic graph path inflation).
@@ -107,7 +107,7 @@ def combine_evaluator_kinds(a: EvaluatorKind, b: EvaluatorKind) -> EvaluatorKind
 
 @dataclass(frozen=True)
 class DiagBundle:
-    """Zero-extra-scan scale-invariant structural diagnostics phi_diag attached to Rel_ev (§4.8, §7.5).
+    """Zero-extra-scan scale-invariant structural diagnostics phi_diag attached to Rel_ev (§3, §5.2).
 
     Supplied by UQA SCORE_TEXT / SCORE_VECTOR / POOL_EVIDENCE for post-seek VERIFY_WITNESS
     to detect 1-doc false-positive collisions without serializing witness text into prompts.
@@ -183,7 +183,7 @@ class WitnessTrace(Generic[X]):
 
 @dataclass(frozen=True)
 class LogitRelation(Generic[X]):
-    """Sparse typed logit-valued relation R: X -> K_log (§2.3–2.4).
+    """Sparse typed logit-valued relation R: X -> K_log (§2.2).
 
     Only tuples in supp(R) = {x : R(x) > -inf} are stored in `weights`.
     Absent keys implicitly map to -inf (structural absence).
@@ -302,7 +302,7 @@ class LogitRelation(Generic[X]):
 
 
 # ---------------------------------------------------------------------------
-# Relational Algebra Operators over LogitRelation (§4.1–4.7)
+# Relational Algebra Operators over LogitRelation (§4.1)
 # ---------------------------------------------------------------------------
 
 
@@ -352,7 +352,7 @@ def relation_intersect(
     left: LogitRelation[X],
     right: LogitRelation[X],
 ) -> LogitRelation[X]:
-    """Structural constraint intersection (§4.2).
+    """Structural constraint intersection (§4.1).
 
     - BOOL cap BOOL -> BOOL with weight 0.0 on B1 cap B2.
     - EVIDENCE cap BOOL (or BOOL cap EVIDENCE) -> masks evidence support by Boolean constraint,
@@ -401,14 +401,14 @@ def relation_difference(
     *,
     allow_approximate_subtrahend: bool = False,
 ) -> LogitRelation[X]:
-    """Support-level difference R \\ S (§4.3).
+    """Support-level difference R \\ S (§4.1).
 
-    Enforces Typing Constraint 4.3.1: the subtrahend S must come from an EXACT evaluator
+    Enforces the §4.1 exact-support constraint: the subtrahend S must come from an EXACT evaluator
     unless explicitly opted into approximate exclusion.
     """
     if right.evaluator is EvaluatorKind.EPS_APPROX and not allow_approximate_subtrahend:
         raise LVMTypeError(
-            "Typing Constraint 4.3.1 violated: DIFFERENCE subtrahend S cannot be an "
+            "§4.1 exact-support constraint violated: DIFFERENCE subtrahend S cannot be an "
             "eps-approximate relation (ANN recall misses cause false-positive leakage). "
             "Evaluate S with an exact index or set allow_approximate_subtrahend=True explicitly."
         )
@@ -423,7 +423,7 @@ def relation_filter(
     rel: LogitRelation[X],
     predicate: Callable[[X], bool],
 ) -> LogitRelation[X]:
-    """Deterministic multiplicative mask Filter_phi(R) (§4.4)."""
+    """Deterministic multiplicative mask Filter_phi(R) (§4.1)."""
     out = {k: v for k, v in rel.weights.items() if predicate(k)}
     return rel.with_weights(out)
 
@@ -433,7 +433,7 @@ def relation_join(
     right: LogitRelation[Y],
     predicate: Callable[[X, Y], bool],
 ) -> LogitRelation[tuple[X, Y]]:
-    """Logit-valued join R |><|_theta S (§4.5).
+    """Logit-valued join R |><|_theta S (§4.1).
 
     Joining EVIDENCE with BOOL preserves evidence weights (R(x) + 0 = R(x)) and e_null.
     """
@@ -517,7 +517,7 @@ def relation_project(
     *,
     mode: SemiringMode = SemiringMode.MAX_PLUS,
 ) -> LogitRelation[Y]:
-    """Projection Project_pi(R)(y) = (+) _{x: pi(x)=y} R(x) (§4.6, Max-Plus default)."""
+    """Projection Project_pi(R)(y) = (+) _{x: pi(x)=y} R(x) (§4.1, Max-Plus default)."""
     if rel.kind is RelationKind.BOOL and mode is SemiringMode.DISJOINT_LSE:
         raise LVMTypeError("DISJOINT_LSE projection is invalid on BOOL relations")
 
@@ -534,7 +534,7 @@ def relation_traverse(
     edges_kind: RelationKind = RelationKind.BOOL,
     edges_evaluator: EvaluatorKind = EvaluatorKind.EXACT,
 ) -> LogitRelation[X]:
-    """Multi-hop graph traversal Traverse_r^k(F) via semiring matrix multiplication (§4.7)."""
+    """Multi-hop graph traversal Traverse_r^k(F) via semiring matrix multiplication (§4.1)."""
     if hops < 0:
         raise ValueError(f"hops must be non-negative, got {hops}")
     if hops == 0:

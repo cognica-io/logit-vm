@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Typed LVM instruction set architecture, static TypeChecker, and transaction deltas (§3.4, §5.5, §8)."""
+"""Typed LVM instruction set architecture, static TypeChecker, and transaction deltas (§3, §5.1, §7.1)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from logit_vm.semiring import (
 
 
 class OpCode(str, Enum):
-    """Typed LVM virtual machine instruction opcodes (§3.4)."""
+    """Typed LVM virtual machine instruction opcodes (§3)."""
 
     NOOP = "NOOP"
     LOAD_SYMBOL = "LOAD_SYMBOL"
@@ -51,7 +51,7 @@ class OpCode(str, Enum):
 
 
 class RegisterClass(str, Enum):
-    """Typed VM register spaces (§3.2)."""
+    """Typed VM register spaces (§3)."""
 
     BOOL_REL = "bool_rel"
     EV_REL = "ev_rel"
@@ -61,7 +61,7 @@ class RegisterClass(str, Enum):
 
 
 class WriteOp(str, Enum):
-    """Typed durable memory write operation (§8.1)."""
+    """Typed durable memory write operation (§7.1)."""
 
     INSERT = "insert"
     UPDATE = "update"
@@ -71,7 +71,7 @@ class WriteOp(str, Enum):
 
 @dataclass(frozen=True)
 class WriteDelta:
-    """Typed memory write delta Delta = (op, table, record_id, payload, evidence, timestamp) (§8.1)."""
+    """Typed memory write delta Delta = (op, table, record_id, payload, evidence, timestamp) (§7.1)."""
 
     op: WriteOp
     table: str
@@ -537,7 +537,7 @@ class Program:
 
     @classmethod
     def noop_halt(cls) -> Program:
-        """Distinguished well-typed fallback program `NOOP HALT` (Theorem 5.5.1)."""
+        """Distinguished well-typed fallback program `NOOP HALT` (§5.1)."""
         return cls((Instruction.noop(), Instruction.halt()))
 
     @property
@@ -548,7 +548,7 @@ class Program:
         return len(self.instructions)
 
     def compose(self, other: Program) -> Program:
-        """Sequential composition P; Q stripping any trailing HALT from P (Theorem 7.4.1)."""
+        """Sequential composition P; Q stripping any trailing HALT from P (Proposition 6.1.1(3))."""
         left = self.instructions
         if left and left[-1].opcode is OpCode.HALT:
             left = left[:-1]
@@ -556,7 +556,7 @@ class Program:
 
 
 # ---------------------------------------------------------------------------
-# Static Typing Context (Gamma) & Pre-Execution TypeChecker (Corollary 5.5.2)
+# Static Typing Context (Gamma) & Pre-Execution TypeChecker (§5.1, Prop. 6.1.1)
 # ---------------------------------------------------------------------------
 
 
@@ -571,7 +571,7 @@ class RegisterType:
 
 @dataclass(frozen=True)
 class TypeContext:
-    """Typing context Gamma governing schema, evaluator exactness, and permissions (§5.2)."""
+    """Typing context Gamma governing schema, evaluator exactness, and permissions (§5.1)."""
 
     tables: frozenset[str] = frozenset()
     text_fields: Mapping[str, frozenset[str]] = field(default_factory=dict)
@@ -582,7 +582,7 @@ class TypeContext:
 
 
 class TypeChecker:
-    """Static verifier enforcing Corollary 5.5.2, Typing Rule 2.3.1, and Constraint 4.3.1."""
+    """Static verifier enforcing Proposition 6.1.1, Typing Rule 2.2.1, and §4.1 exact-support DIFFERENCE."""
 
     @staticmethod
     def verify(program: Program, gamma: TypeContext) -> dict[str, RegisterType]:
@@ -689,7 +689,7 @@ class TypeChecker:
                 allow_approx = bool(inst.params.get("allow_approximate_subtrahend", False))
                 if t2.evaluator is EvaluatorKind.EPS_APPROX and not allow_approx:
                     raise LVMTypeError(
-                        f"Step {idx}: Typing Constraint 4.3.1 violated — DIFFERENCE subtrahend "
+                        f"Step {idx}: §4.1 exact-support constraint violated — DIFFERENCE subtrahend "
                         f"{inst.srcs[1]!r} is EPS_APPROX"
                     )
                 env[inst.dst] = RegisterType(
@@ -805,7 +805,7 @@ class TypeChecker:
                 src_t = require_reg(inst.srcs[0], inst)
                 if src_t.reg_class is not RegisterClass.EV_REL:
                     raise LVMTypeError(
-                        f"Step {idx}: Typing Rule 2.3.1 violated — {op.value} requires EV_REL, "
+                        f"Step {idx}: Typing Rule 2.2.1 violated — {op.value} requires EV_REL, "
                         f"got {src_t.reg_class.value}. Apply CALIBRATE_BOOL or SCORE_* first."
                     )
                 if len(inst.srcs) == 2:

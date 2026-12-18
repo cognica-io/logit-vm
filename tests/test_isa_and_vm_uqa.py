@@ -37,7 +37,7 @@ from logit_vm import (
 
 
 def test_worked_example_section_10_end_to_end_on_uqa() -> None:
-    """End-to-end execution of §10: Instagram -> Meta -> Mark Zuckerberg on UQA 0.7.0."""
+    """End-to-end execution of §8 worked trace pattern: Instagram -> Meta -> Mark Zuckerberg on UQA 0.7.0."""
     tok = SimpleTokenizer(
         [
             ".", "The", " founder", " of", " Meta", " is",
@@ -97,7 +97,7 @@ def test_worked_example_section_10_end_to_end_on_uqa() -> None:
             ]
         )
 
-        # Determinism check (Theorem 7.3.1): two runs yield identical registers & trie scores
+        # Determinism check (Proposition 6.1.1(3)): two runs yield identical registers & trie scores
         st1 = vm.eval(prog)
         st2 = vm.eval(prog)
         assert st1.episode is not None and st2.episode is not None
@@ -136,7 +136,7 @@ def test_static_typechecker_enforces_rule_2_3_1_and_constraint_4_3_1() -> None:
         db.create_hnsw_index("vecs", "emb", m=4, ef_construction=16, ef_search=16)
         gamma = db.build_type_context(allow_writes=False)
 
-        # 1. Typing Rule 2.3.1: raw BOOL -> ACCUM rejected statically BEFORE execution
+        # 1. Typing Rule 2.2.1: raw BOOL -> ACCUM rejected statically BEFORE execution
         bad_bool_accum = Program.from_instructions(
             [
                 Instruction.load_symbol("s0", "hello"),
@@ -145,10 +145,10 @@ def test_static_typechecker_enforces_rule_2_3_1_and_constraint_4_3_1() -> None:
                 Instruction.halt(),
             ]
         )
-        with pytest.raises(LVMTypeError, match="Typing Rule 2.3.1"):
+        with pytest.raises(LVMTypeError, match="Typing Rule 2.2.1"):
             TypeChecker.verify(bad_bool_accum, gamma)
 
-        # 2. Typing Constraint 4.3.1: HNSW (EPS_APPROX) as DIFFERENCE subtrahend rejected statically
+        # 2. §4.1 exact-support constraint: HNSW (EPS_APPROX) as DIFFERENCE subtrahend rejected statically
         bad_diff = Program.from_instructions(
             [
                 Instruction.load_symbol("s0", "hello"),
@@ -159,7 +159,7 @@ def test_static_typechecker_enforces_rule_2_3_1_and_constraint_4_3_1() -> None:
                 Instruction.halt(),
             ]
         )
-        with pytest.raises(LVMTypeError, match="Typing Constraint 4.3.1"):
+        with pytest.raises(LVMTypeError, match="§4.1 exact-support constraint"):
             TypeChecker.verify(bad_diff, gamma)
 
         # 3. Read-only TypeContext blocks WRITE / COMMIT
@@ -210,7 +210,7 @@ def test_commit_advances_epoch_invalidates_cache_and_recalibrates_on_uqa() -> No
         assert st_commit.epoch == 1
         assert db.epoch == 1
 
-        # Cache MUST invalidate automatically at epoch 1 (Definition 6.0.1) and stay finite
+        # Cache MUST invalidate automatically at epoch 1 (§6.1, §7.1) and stay finite
         ep3, hit3 = vm.eval_cached("q1", read_prog)
         assert not hit3
         assert ep3.epoch == 1
@@ -239,7 +239,7 @@ def test_program_composition_and_cow_write_buffer_isolation() -> None:
             ]
         )
 
-        # Theorem 7.4.1: Eval(P1; P2, s) == Eval(P2, Eval(P1, s))
+        # Proposition 6.1.1(3): Eval(P1; P2, s) == Eval(P2, Eval(P1, s))
         s_comp = vm.eval(p1.compose(p2))
         s_mid = vm.eval(p1)
         s_mid.halted = False
@@ -453,7 +453,7 @@ def test_typed_count_prior_modes_scope_binding_and_commit_extensivity_on_uqa() -
         r_rate_1, n_1 = CountPrior.rate(0.05).resolve(db.stats, "items")
         assert (r_rate_1, n_1) == (pytest.approx(20.0), 400)  # scaled 4x automatically!
         r_cal_1, _ = CountPrior.collection_cal(0.9, r_ref=5.0, n_ref=100).resolve(db.stats, "items")
-        assert r_cal_1 == pytest.approx(20.0)  # Prop. 3.25(ii) exact linear scaling!
+        assert r_cal_1 == pytest.approx(20.0)  # Jeong (2026, Prop. 2.14(ii)) exact linear scaling!
         r_fan_1, _ = CountPrior.catalog_fanout("dept_members", mult=1.0).resolve(db.stats, "items")
         assert r_fan_1 == pytest.approx(20.0)  # catalog fanout scaled 4x automatically!
         r_exact_1, _ = CountPrior.exact(3.0).resolve(db.stats, "items")
@@ -478,7 +478,7 @@ def test_typed_count_prior_modes_scope_binding_and_commit_extensivity_on_uqa() -
 
 
 def test_section_4_2_ceiling_nonlinear_llr_feasibility_and_boundary_contracts() -> None:
-    """Verify revised §4.2: omega_col < 1 nonlinear relevance LLR, strict feasibility, and boundary scopes."""
+    """Verify §4.2: omega_col < 1 nonlinear relevance LLR, strict feasibility, and boundary scopes."""
     from scipy.special import logit as sp_logit
 
     from logit_vm.calibration import score_relation_llr, solve_count_constrained_newton

@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""PyTorch counterfactual residual training, normalized compilers, and slot triggers (§13)."""
+"""PyTorch counterfactual residual training, normalized compilers, and slot triggers (§10)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from logit_vm.calibration import solve_count_constrained_newton
 
 
 class FlatLogSoftmaxCompiler(nn.Module):
-    """Single-head normalized log_softmax compiler over a bounded program space (§13.1)."""
+    """Single-head normalized log_softmax compiler over a bounded program space (§5.1, §10.1)."""
 
     def __init__(self, input_dim: int, num_programs: int, hidden_dim: int = 64) -> None:
         super().__init__()
@@ -39,7 +39,7 @@ class FlatLogSoftmaxCompiler(nn.Module):
 
 
 class FactoredLogSoftmaxCompiler(nn.Module):
-    """Two-step hierarchical normalized log_softmax compiler (NOOP | entity -> relation) (§5.3, §13.1).
+    """Two-step hierarchical normalized log_softmax compiler (NOOP | entity -> relation) (§5.1, §10.1).
 
     Index 0 corresponds to NOOP HALT; index `1 + entity * num_relations + rel` corresponds
     to the typed lookup `(entity, rel)`. Every step score is normalized via log_softmax <= 0.
@@ -73,10 +73,10 @@ class FactoredLogSoftmaxCompiler(nn.Module):
 
 
 class StateConditionedSlotTrigger(nn.Module):
-    """Differentiable state-conditioned slot trigger Trigger_theta(x_{<=t}, s_t) (§6.0, §13.13).
+    """Differentiable state-conditioned slot trigger Trigger_theta(x_{<=t}, s_t) (§6.1, §10).
 
     Conditioning on both emitted prefix tokens `x_{<=t}` AND the base LM's current logit/prob
-    state `s_t` resolves structural discourse ambiguity where prefix-only triggers fail (§14.4).
+    state `s_t` resolves structural discourse ambiguity where prefix-only triggers fail (Appendix A, Suite D).
     """
 
     def __init__(
@@ -132,7 +132,7 @@ def train_slot_trigger(
     lr: float = 0.02,
     false_trigger_cost: float = 0.02,
 ) -> list[float]:
-    """Train StateConditionedSlotTrigger via soft BCE + false-trigger cost penalty (§13.13)."""
+    """Train StateConditionedSlotTrigger via soft BCE + false-trigger cost penalty (§6.1, §10)."""
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     losses: list[float] = []
     model.train()
@@ -151,7 +151,7 @@ def train_slot_trigger(
 
 
 # ---------------------------------------------------------------------------
-# Counterfactual Residual Trainer (§13.2, §13.7, §13.12, §13.14)
+# Counterfactual Residual Trainer (§10.1)
 # ---------------------------------------------------------------------------
 
 
@@ -189,12 +189,12 @@ class ResidualTrainingReport:
 
 
 class CounterfactualResidualTrainer:
-    """Residual stop_gradient + Counterfactual DB Randomization trainer (§13.2, §13.7, §13.14).
+    """Residual stop_gradient + Counterfactual DB Randomization trainer (§10.1).
 
     Simultaneously prevents:
     1. Base-logit memorization override after transactional COMMIT (via stop_gradient + CF DB)
     2. NOOP HALT collapse on mutable queries (via CF DB anti-memorization)
-    3. Spurious program aliasing (Theorem 13.7.1: unique causal maximizer under D_cf)
+    3. Spurious program aliasing (Theorem 10.1.1: identifiability under D_cf)
     while preserving 100% NOOP routing and base accuracy on immutable linguistic queries.
     """
 
@@ -248,7 +248,7 @@ class CounterfactualResidualTrainer:
                 F.cross_entropy(self.base_model(x_immutable), y_immutable).backward()  # type: ignore[no-untyped-call]
                 opt_base.step()
 
-        # Phase 1: Optional trace bootstrap (§13.10)
+        # Phase 1: Optional trace bootstrap warm-start (§10.1)
         if cfg.bootstrap_steps > 0 and gold_mutable_programs is not None:
             self.compiler.train()
             for _ in range(cfg.bootstrap_steps):
@@ -303,7 +303,7 @@ class CounterfactualResidualTrainer:
             row_idx = torch.arange(n_all, device=x_all.device)[:, None]
             prog_idx = torch.arange(n_progs, device=x_all.device)[None, :]
 
-            # Multi-snapshot counterfactual expectation (Thm 13.7.1) reduces gradient variance Kx
+            # Multi-snapshot counterfactual expectation (Thm 10.1.1) reduces gradient variance Kx
             exec_losses: list[Tensor] = []
             base_mut_losses: list[Tensor] = []
             for s_idx in range(k_cf):
@@ -371,12 +371,12 @@ class CounterfactualResidualTrainer:
 
 
 # ---------------------------------------------------------------------------
-# Exact Implicit-Function-Theorem Count Calibration Autograd Primitive (§13.7.1)
+# Exact Implicit-Function-Theorem Count Calibration Autograd Primitive (§10.2, Thm 10.2.2)
 # ---------------------------------------------------------------------------
 
 
 class ImplicitCountCalibrationFn(torch.autograd.Function):
-    """Differentiable wrapper over Safeguarded Newton count solver (Jeong, 2026b, Proc. 3.14).
+    """Differentiable wrapper over Safeguarded Newton count solver (§4.2, §10.2; Jeong, 2026, §2.3).
 
     Forward runs strictly outside autograd (NumPy / UQA C++ / Rust) and solves:
         sum_{d in matched} sigmoid(alpha_q * s_d - c_q) + n_unmatched * sigmoid(-c_q) = R_q / omega
@@ -386,7 +386,7 @@ class ImplicitCountCalibrationFn(torch.autograd.Function):
     Backward applies the Implicit Function Theorem:
         dL / dR_q = -(1 / (omega * V_eff)) * (dL / dc_q),
     where `V_eff = max(V_q, v_floor_eps * (R_q / omega))` clamps Fermi-Dirac band-gap spikes
-    (Remark 3.9) while preserving exact dilute-limit O(1) cancellation `R_q / (omega * V_q) -> 1`
+    (Jeong, 2026, Rem. 2.6) while preserving exact dilute-limit O(1) cancellation `R_q / (omega * V_q) -> 1`
     when paired with log-multiplier parameterization `R_q = R_base * exp(eta)`.
     """
 
@@ -411,7 +411,7 @@ class ImplicitCountCalibrationFn(torch.autograd.Function):
         if not math.isfinite(om) or not (0.0 < om <= 1.0):
             raise ValueError(f"omega_col must lie in (0, 1], got {omega_col!r}")
 
-        # Revised §4.2 / Theorem 10.2.2 boundary contract: empty scopes and infeasible counts
+        # §4.2 / Theorem 10.2.2 boundary contract: empty scopes and infeasible counts
         # (R_q <= 0 or R_q >= omega_col * N) carry no interior-root derivative.
         infeasible = (
             n_total <= 0
@@ -478,7 +478,7 @@ def implicit_count_posteriors(
     """Return `(P_pool = omega_col * sigmoid(alpha_q * scores - c_q), c_q)` differentiable wrt `r_q`.
 
     Enables zero-DB-autodiff training against any downstream loss on `P_pool` or `c_q`:
-    pool-level BCE (Prop. 3.22), ceiling-capped BCE (Cor. 3.24), or soft `TypedKVRegister`
+    pool-level BCE (§10.2), ceiling-capped BCE (Jeong, 2026, Cor. 2.12), or soft `TypedKVRegister`
     admission supervision.
     """
     c_q = solve_count_calibration_implicit(

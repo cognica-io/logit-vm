@@ -1225,7 +1225,7 @@ def run_part_p1_b_unanswerable(
     verifier.load_state_dict(best_state)
     verifier.eval()
 
-    # Calibration Separation (§13.14): fit Platt (T, bias) + Bayes Youden-J gate strictly on D_cal!
+    # Calibration Separation (§10.1, §11.3): fit Platt (T, bias) + Bayes Youden-J gate strictly on D_cal!
     verifier.calibrate(
         cal_hq,
         cal_uw,

@@ -267,7 +267,7 @@ def test_implicit_count_calibration_ift_exact_finite_diff_dilute_and_bandgap() -
         rel_err = abs(grad_ift - grad_fd) / max(abs(grad_fd), 1e-9)
         assert rel_err < 1e-5, f"IFT mismatch at omega={omega_col}: ift={grad_ift}, fd={grad_fd}"
 
-    # 2. Dilute-regime O(1) cancellation check (Corollary 3.8): R_q / (omega * V_q) -> 1 across 2 decades!
+    # 2. Dilute-regime O(1) cancellation check (Thm 10.2.2; Jeong, 2026, Cor. 2.5): R_q / (omega * V_q) -> 1
     s_dilute = np.linspace(0.5, 2.0, 200, dtype=np.float64)
     for r_test in (0.5, 5.0, 50.0):
         _, v_q, _ = solve_count_constrained_newton(
@@ -276,7 +276,7 @@ def test_implicit_count_calibration_ift_exact_finite_diff_dilute_and_bandgap() -
         ratio = r_test / (0.8 * v_q)
         assert 0.98 <= ratio <= 1.05, f"Dilute cancellation drifted at R_q={r_test}: {ratio}"
 
-    # 3. Fermi-Dirac band-gap blowup clamp (Remark 3.9): sharp score cliff with R_q = k=3 drives V_q -> 0
+    # 3. Fermi-Dirac band-gap blowup clamp (Jeong, 2026, Rem. 2.6; Thm 10.2.2): R_q = k=3 drives V_q -> 0
     s_gap = torch.tensor([10.0, 10.0, 10.0, 0.0, 0.0, 0.0], dtype=torch.float64)
     _, v_gap, _ = solve_count_constrained_newton(
         s_gap.numpy(), alpha_q=3.5, n_unmatched=100, expected_relevant=3.0, omega_col=1.0
@@ -310,7 +310,7 @@ def test_implicit_count_calibration_ift_exact_finite_diff_dilute_and_bandgap() -
     learned_r = float(head.predict_r_q(h_in, r_base=2.0).item())
     assert 4.5 <= learned_r <= 7.5, f"Expected IFT-learned R_q ~ 6.0, got {learned_r:.3f}"
 
-    # 5. Revised §4.2 / Theorem 10.2.2 boundary contract: infeasible counts carry zero interior-root derivative
+    # 5. §4.2 / Theorem 10.2.2 boundary contract: infeasible counts carry zero interior-root derivative
     s_small = torch.tensor([5.0, 2.0], dtype=torch.float64)
     for bad_r, bad_unm, om in ((0.0, 8, 1.0), (-1.0, 8, 1.0), (6.5, 8, 0.6), (1.0, 0, 1.0)):
         r_bad = torch.tensor(bad_r, dtype=torch.float64, requires_grad=True)

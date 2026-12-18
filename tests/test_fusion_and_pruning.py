@@ -177,7 +177,7 @@ def test_theorem_7_5_3_answerability_coupled_poe_superlinear_barrier() -> None:
     # Effective base-margin vs DB-evidence advantage strengthens by (4.0 / 2.5) / 0.5 = 3.2x!
     assert (4.0 / tau_half) / rho_half == pytest.approx(3.2)
 
-    # 2. Neutral invariance at pi_ans = 0 and exact Prop 7.5.2 equivalence at pi_ans = 1, omega_col = 1
+    # 2. Neutral invariance at pi_ans = 0 and exact Prop. 6.2.2 equivalence at pi_ans = 1, omega_col = 1
     v_size = 500
     lm = np.full(v_size, -12.0)
     lm[0] = 10.0  # well-known base fact (margin = 10 over lm[1] = 0.0)
@@ -232,13 +232,13 @@ def test_theorem_7_5_3_answerability_coupled_poe_superlinear_barrier() -> None:
 
 
 def test_theorem_6_2_3_gated_outer_gamma_continuity_and_exact_base_recovery() -> None:
-    """Verify revised Theorem 6.2.3 (eq. 6.3): gamma(u) = 1 / (1 + u * r) recovers base distribution continuously."""
+    """Verify Theorem 6.2.3 (eq. 6.3): gamma(u) = 1 / (1 + u * r) recovers base distribution continuously."""
     assert answerability_coupled_gamma(0.0, correlation=0.5) == pytest.approx(1.0)
     assert answerability_coupled_gamma(0.5, correlation=0.5) == pytest.approx(1.0 / 1.25)
     assert answerability_coupled_gamma(1.0, correlation=0.5) == pytest.approx(1.0 / 1.5)
     assert answerability_coupled_gamma(0.4, correlation=0.5, deadzone_eta=0.5) == pytest.approx(1.0)
 
-    # Example from revised §6.2: base distribution (0.9, 0.1) at r = 0.5 must NOT jump to (0.8123, 0.1877)
+    # Example from §6.2: base distribution (0.9, 0.1) at r = 0.5 must NOT jump to (0.8123, 0.1877)
     base_probs = np.array([0.9, 0.1], dtype=np.float64)
     lm = np.log(base_probs)
     db_delta = np.array([0.0, 2.0], dtype=np.float64)

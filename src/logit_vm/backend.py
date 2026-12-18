@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Database backend protocol and UQA Engine (uqa) implementation (§3.1, §8, §9)."""
+"""Database backend protocol and UQA Engine (uqa) implementation (§3, §7.1–7.2)."""
 
 from __future__ import annotations
 
@@ -144,7 +144,7 @@ class UQABackend:
     - Document / FTS tables (`create_default_table`, BM25 -> count-constrained native LLR)
     - SQL tables with exact cosine or HNSW vector indexes (tracking EvaluatorKind!)
     - Property graphs via Cypher (`create_graph`, `run_cypher`)
-    - Epoch-versioned statistics T_tau updated atomically on COMMIT (§8.2)
+    - Epoch-versioned statistics T_tau updated atomically on COMMIT (§7.1)
     """
 
     def __init__(self, path: str | Path | None = None) -> None:
@@ -417,7 +417,7 @@ class UQABackend:
             f"CREATE INDEX {idx} ON {table} USING hnsw ({field}) "
             f"WITH (m={m}, ef_construction={ef_construction}, ef_search={ef_search}, seed={seed})"
         )
-        # Register physical evaluator as EPS_APPROX (enforcing Typing Constraint 4.3.1!)
+        # Register physical evaluator as EPS_APPROX (enforcing §4.1 DIFFERENCE exact-support rule!)
         self._vector_evaluators[(table, field)] = EvaluatorKind.EPS_APPROX
         self._save_schema()
 
@@ -497,7 +497,7 @@ class UQABackend:
         scope_size: int | None = None,
         is_unique_key: bool = False,
     ) -> LogitRelation[int]:
-        """Score candidate relation with epoch-calibrated count-constrained LLR (§4.8, §8.2).
+        """Score candidate relation with epoch-calibrated count-constrained LLR (§4.2, §7.1).
 
         When a typed `CountPrior` is supplied, resolves `R_q^+` dynamically against `EpochStats`
         (`T_tau`) and binds explicitly to `CORPUS` or `FILTERED_SCOPE` (`scope_size`), keeping
@@ -579,7 +579,7 @@ class UQABackend:
         filter_sql: str | None = None,
         estimated_selectivity: float | None = None,
     ) -> LogitRelation[int]:
-        """Vector candidate seek returning Rel_bool(DocID) tagged EXACT or EPS_APPROX (§9.1)."""
+        """Vector candidate seek returning Rel_bool(DocID) tagged EXACT or EPS_APPROX (§7.2)."""
         ev_kind = self._vector_evaluators.get((table, field), EvaluatorKind.EXACT)
         if k <= 0:
             raise ValueError("k must be positive")
@@ -634,7 +634,7 @@ class UQABackend:
         *,
         ceiling: float | None = None,
     ) -> LogitRelation[int]:
-        """Tail-unit log-linear cosine LLR scorer over vector candidates (§4.8)."""
+        """Tail-unit log-linear cosine LLR scorer over vector candidates (Jeong, 2026, §3.5)."""
         qvec_key = tuple(float(x) for x in query_vector)
         cached_entry = self._last_vector_scores.get((table, field))
         cached: dict[int, float] | None = (
@@ -684,7 +684,7 @@ class UQABackend:
         *,
         mode: SemiringMode = SemiringMode.MAX_PLUS,
     ) -> LogitRelation[Any]:
-        """Project DocID relation onto a document field via UQA lookup (§4.6, Max-Plus default)."""
+        """Project DocID relation onto a document field via UQA lookup (§4.1, Max-Plus default)."""
         mapping: dict[int, Any] = {}
         for doc_id in rel.weights:
             if table in self._doc_tables:
@@ -855,7 +855,7 @@ class UQABackend:
                     self._restore_caches(saved_caches)
 
     def apply_commit(self, deltas: Sequence[WriteDelta]) -> int:
-        """Atomically apply buffered WriteDeltas, advance epoch tau -> tau + 1, and invalidate T_tau (§8.2).
+        """Atomically apply buffered WriteDeltas, advance epoch tau -> tau + 1, and invalidate T_tau (§7.1).
 
         All document-table and SQL-table mutations execute within a single ACID UQA transaction
         (or nested SAVEPOINT when inside an active transaction/overlay). Any error on any delta

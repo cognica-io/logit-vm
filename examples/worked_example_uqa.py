@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Worked Example (§10): Deterministic Logit VM execution on UQA Engine (v0.7.0).
+"""Worked Example (§8): Deterministic Logit VM execution on UQA Engine (v0.7.0).
 
 Query: "Who founded the company that acquired Instagram?"
 Demonstrates:
@@ -85,7 +85,7 @@ def main() -> None:
             "CREATE (c:Company {name: 'PhotoCorp'})-[:FOUNDED_BY]->(p:Person {name: 'Jane Doe'})",
         )
 
-        # 3. Compile & verify typed LVM program (§10)
+        # 3. Compile & verify typed LVM program (§8)
         vm = LogitVM(
             db,
             type_context=db.build_type_context(),

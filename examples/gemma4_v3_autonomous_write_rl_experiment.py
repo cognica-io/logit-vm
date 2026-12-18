@@ -6,7 +6,7 @@
 
 """Suite M: Autonomous Multi-Turn Memory WRITE/COMMIT Policy Learning on Gemma 4 + UQA 0.7.0.
 
-Empirically validates §13.15 (Theorem 13.15.1) and §15.5 on real Gemma 4 (`google/gemma-4-E2B-it`)
+Empirically validates §10.3 (Theorem 10.3.1) and §11.5 on real Gemma 4 (`google/gemma-4-E2B-it`)
 and embedded `UQABackend` + `LogitVM`:
 
   - M1 (Delayed-Reward Multi-Turn RL Benchmark across 3 Random Seeds, 0 Per-Turn Write Labels):
@@ -18,7 +18,7 @@ and embedded `UQABackend` + `LogitVM`:
         3. Prompt-Only `Det-CF-RL` (ablation without Read-Before-Write DB probe)
         4. Read-Before-Write `REINFORCE + EMA`
         5. Read-Before-Write `GRPO-RLOO (G=8)`
-        6. Read-Before-Write `Det-CF-RL` (Theorem 13.15.1 — Exact Zero-Bias Rao-Blackwellized
+        6. Read-Before-Write `Det-CF-RL` (Theorem 10.3.1 — Exact Zero-Bias Rao-Blackwellized
            Forked-VM Counterfactual Policy Gradient with CRN, 0 extra LLM forward passes)
       Every test episode is evaluated end-to-end on LIVE `LogitVM` + `UQABackend`.
 
@@ -26,7 +26,7 @@ and embedded `UQABackend` + `LogitVM`:
       Runs the RL-trained `Det-CF-RL` write policy (0 gold write traces) inside a live 8-turn
       conversation on brand-new unseen entity "Project Solaris" (INSERT -> READ -> RUMOR decoy ->
       READ -> UPDATE + cache invalidation -> READ -> DELETE revocation -> READ abstention) with
-      real Gemma 4 autoregressive decoding under unified `evidence_scale = 1.0` (Theorem 7.5.3).
+      real Gemma 4 autoregressive decoding under unified `evidence_scale = 1.0` (Theorem 6.2.3).
 """
 
 from __future__ import annotations
@@ -734,7 +734,7 @@ def run_m1_rl_benchmark(
             }
         )
 
-        # 5) Read-Before-Write Det-CF-NPG (Theorem 13.15.1 — Forked-VM Soft-Q Natural PG / Mirror Ascent)
+        # 5) Read-Before-Write Det-CF-NPG (Theorem 10.3.1 — Forked-VM Soft-Q Fitting / Mirror Ascent)
         torch.manual_seed(sd)
         pol_cf_npg = TransactionalWritePolicy(
             hidden_dim=hidden_dim, mlp_hidden=64, use_db_probe=True, dropout=0.30

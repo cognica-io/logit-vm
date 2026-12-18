@@ -14,7 +14,7 @@ Validates LogitVM + embedded UQA 0.7.0 on real `gemma-4-26B-A4B-it` (26B total /
      Measures 26B-A4B's actual parametric logit gaps (Delta_base) across 12 world facts and tests
      100% counterfactual override + instant zero-shot post-COMMIT entity updates over a 1,000-doc UQA DB.
   2. Suite G6 (M=20 Tied-Distractor Conservation Abstention):
-     Verifies Theorem 3.7 count conservation drives rho_rel <= 1/20 -> base 26B-A4B knowledge 100% preserved.
+     Verifies §4.2 (Jeong, 2026, Thm 2.4) count conservation drives rho_rel <= 1/20 -> base 26B-A4B knowledge 100% preserved.
   3. Suite H (Dual-Channel Hybrid TypedKVRegister Multi-Record Reasoning + COMMIT Cache Invalidation):
      Verifies serialized llama.cpp KV-register compilation, sub-millisecond KV state cloning, multi-record
      superlative/comparative reasoning, and epoch-versioned cache invalidation after live UQA COMMIT.

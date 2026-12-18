@@ -14,7 +14,7 @@ compiler training on real UQA 0.7.0 + PyTorch + Gemma 4 (`google/gemma-4-E2B-it`
   - G9-B: Extensive Calibration Rot across 10x Live UQA COMMIT Growth (N = 200 -> 2,000) &
           Filtered WHERE Population-Scope Binding (CORPUS vs. FILTERED_SCOPE decoupled from LIMIT k).
   - G9-C: Exact Implicit-Function-Theorem (`ImplicitCountCalibrationFn`) Gradient Verification
-          (finite-difference exactness, dilute O(1) cancellation, Remark 3.9 band-gap clamp) and
+          (finite-difference exactness, dilute O(1) cancellation, Jeong 2026 Rem. 2.6 band-gap clamp) and
           `IntensiveCountPriorHead` trained purely via pool-BCE on real Gemma 4 Layer 20/26 states
           surviving 4x live UQA COMMIT expansion with zero retraining.
 """
@@ -156,7 +156,7 @@ def run_g9a_beta_trap_and_discrete_astar() -> dict[str, Any]:
                 bucket_delta_top.append(float(delta_top))
                 bucket_max_p.append(float(cal.max_posterior))
 
-                # 2) Pool-level BCE (Proposition 3.22: unique minimizer at sum_d p_d = R_q^*)
+                # 2) Pool-level BCE (§10.2 / App. B: unique minimizer at sum_d p_d = R_q^* when omega=1)
                 ps = np.clip(
                     np.array([cal.cond_posterior(smap[d + 1]) for d in range(pool_k)], dtype=np.float64),
                     1e-9,
@@ -510,9 +510,9 @@ def run_g9b_commit_extensivity_and_scope_binding() -> dict[str, Any]:
                 prior_typed=CountPrior.rate(0.04, kappa=kappa),
                 eval_pool_k=120,
             ),
-            # 2) COLLECTION_CAL linear Prop 3.25(ii) rescaling: r_ref=8, n_ref=200 -> 80.0!
+            # 2) COLLECTION_CAL linear Prop. 2.14(ii) (Jeong, 2026) rescaling: r_ref=8, n_ref=200 -> 80.0!
             eval_query_epoch1(
-                "CollectionCal Linear Rescale (Prop 3.25(ii))",
+                "CollectionCal Linear Rescale (Jeong, 2026, Prop. 2.14(ii))",
                 "cryogenic superconducting cable",
                 gold_topical_all,
                 prior_stale=CountPrior.exact(8.0, kappa=kappa),
@@ -610,7 +610,7 @@ def run_g9c_ift_and_gemma4_intensive_head(runner: HFLVMRunner) -> dict[str, Any]
         _, v_q, _ = solve_count_constrained_newton(s_dil, alpha_q=0.5, n_unmatched=50_000, expected_relevant=r_v, omega_col=0.8)
         dilute_ratios[str(r_v)] = float(r_v / (0.8 * v_q))
 
-    # Remark 3.9 Fermi-Dirac band-gap clamp demonstration
+    # Jeong (2026, Rem. 2.6) / Theorem 10.2.2 Fermi-Dirac band-gap clamp demonstration
     s_gap = torch.tensor([10.0, 10.0, 10.0, 0.0, 0.0, 0.0], dtype=torch.float64)
     _, v_gap, _ = solve_count_constrained_newton(s_gap.numpy(), alpha_q=3.5, n_unmatched=100, expected_relevant=3.0)
     raw_deriv_unclamped = 1.0 / max(v_gap, 1e-18)
@@ -626,7 +626,7 @@ def run_g9c_ift_and_gemma4_intensive_head(runner: HFLVMRunner) -> dict[str, Any]
     )
     print(f"  [Dilute O(1) Cancellation R_q/(omega*V_q)] {dilute_ratios}")
     print(
-        f"  [Remark 3.9 Band-Gap Clamp] V_q={v_gap:.2e} -> unclamped |dc/dR|={raw_deriv_unclamped:.1f} "
+        f"  [Band-Gap Clamp (Thm 10.2.2)] V_q={v_gap:.2e} -> unclamped |dc/dR|={raw_deriv_unclamped:.1f} "
         f"vs clamped={clamped_deriv:.2f}"
     )
 

@@ -6,7 +6,7 @@
 
 """Suite M3: End-to-End Free-Form Open-Schema Multi-Record Autonomous Memory (0% Harness Metadata).
 
-Closes the remaining open seam from §14.14(3) by removing ALL externally supplied
+Evaluates the open-schema setting (§11.5, Suite M3) by removing ALL externally supplied
 `(entity, attribute, candidate_value)` slot metadata from Suite M. Every system receives ONLY
 raw natural-language user turns (`observe_user_turn(raw_text)`) and raw natural-language
 questions (`answer_query(raw_question)`), evaluated end-to-end on live **UQA 0.7.0** + **Gemma 4**

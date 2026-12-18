@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Autonomous multi-turn transactional memory WRITE/COMMIT policy learning (§13.15, §15.5).
+"""Autonomous multi-turn transactional memory WRITE/COMMIT policy learning (§10.3, §11.5).
 
 Implements:
   - Typed transactional memory actions (`NOOP`, `INSERT_COMMIT`, `UPDATE_COMMIT`, `DELETE_COMMIT`)
@@ -18,7 +18,7 @@ Implements:
   - Three delayed-reward RL trainers:
       1. `ReinforceBaselineTrainer`: trajectory-level REINFORCE with EMA baseline.
       2. `GRPOTrainer`: Group-Relative Policy Optimization (RLOO, G rollouts/episode).
-      3. `ForkedCounterfactualRLTrainer` (`Det-CF-RL`, Theorem 13.15.1): exact zero-bias
+      3. `ForkedCounterfactualRLTrainer` (`Det-CF-RL`, Theorem 10.3.1): exact zero-bias
          Rao-Blackwellized Forked-VM Counterfactual Policy Gradient with Common Random Numbers
          (CRN), reducing O(|A|^T) multi-turn beam search to O(T |A|) sub-ms VM forks with
          zero extra LLM forward passes.
@@ -43,7 +43,7 @@ from logit_vm.vm import LogitVM
 
 
 class MemoryAction(IntEnum):
-    """Typed transactional memory write actions compiled into LVM programs (§8.1, §15.5)."""
+    """Typed transactional memory write actions compiled into LVM programs (§7.1, §10.3)."""
 
     NOOP = 0
     INSERT_COMMIT = 1
@@ -709,7 +709,7 @@ def _sample_crn_future_text_embs(
     """Sample one shared on-policy (train-mode) `text_proj` draw per future turn `t' > start_turn`.
 
     Sharing these draws across all `|A|` VM forks at `start_turn` keeps Dropout masks
-    strictly on-policy (`pi_theta^train` == rollout policy, preserving Theorem 13.15.1 exact
+    strictly on-policy (`pi_theta^train` == rollout policy, preserving Theorem 10.3.1 exact
     zero bias even when `dropout > 0`) while preserving CRN variance cancellation across forks.
     """
     n_turns = len(turns)
@@ -1008,7 +1008,7 @@ class GRPOTrainer:
 
 
 class ForkedCounterfactualRLTrainer:
-    """LVM-Native `Det-CF-RL` (Theorem 13.15.1): Exact Zero-Bias Rao-Blackwellized VM-Fork PG.
+    """LVM-Native `Det-CF-RL` (Theorem 10.3.1): Exact Zero-Bias Rao-Blackwellized VM-Fork PG.
 
     Exploits LVM's deterministic copy-on-write VM state (`store.fork()`) and cached LLM hidden
     states `h_t`: along an on-policy trajectory, at each turn `t`, forks the VM across all
@@ -1068,7 +1068,7 @@ class ForkedCounterfactualRLTrainer:
 
                     # Common Random Numbers (CRN) shared across all 4 counterfactual VM forks at turn t,
                     # including shared train-mode Dropout masks for turns t+1..T-1 so rollout policy ==
-                    # spine policy (exact zero bias for Theorem 13.15.1 even with active Dropout!).
+                    # spine policy (exact zero bias for Theorem 10.3.1 even with active Dropout!).
                     crn_u = rng.uniform(0.0, 1.0, size=len(ep.turns)).tolist()
                     crn_fut_h = _sample_crn_future_text_embs(self.policy, ep.turns, t)
                     q_vals = np.zeros(NUM_MEMORY_ACTIONS, dtype=np.float64)
@@ -1094,7 +1094,7 @@ class ForkedCounterfactualRLTrainer:
                         q_target = F.softmax((q_t - q_t.max()) / float(self.cfg.mirror_tau), dim=-1)
                         surrogate = -(q_target.detach() * lp).sum() - self.cfg.entropy_coef * ent
                     else:
-                        # Exact zero-bias Rao-Blackwellized Policy Gradient (Theorem 13.15.1)
+                        # Exact zero-bias Rao-Blackwellized Policy Gradient (Theorem 10.3.1)
                         v_baseline = (probs.detach() * q_t).sum()
                         adv_vec = q_t - v_baseline
                         surrogate = -(probs * adv_vec.detach()).sum() - self.cfg.entropy_coef * ent

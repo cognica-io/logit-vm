@@ -632,7 +632,7 @@ def execute_lvm_coi_multihop(
     max_hops: int = 4,
     mode: SemiringMode = SemiringMode.MAX_PLUS,
 ) -> tuple[list[int], list[str], float]:
-    """LVM Chain-of-Instruction (CoI) Multi-Hop (§5.1.2) over unmodified `LogitVM` ISA.
+    """LVM Chain-of-Instruction (CoI) Multi-Hop (§5.1, §11.7) over unmodified `LogitVM` ISA.
 
     Starts cleanly from the question (preventing BM25 distractor poisoning during hop
     compilation), interleaves neural `LOAD_SYMBOL` compilation with deterministic UQA

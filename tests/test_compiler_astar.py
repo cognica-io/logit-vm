@@ -116,7 +116,7 @@ def test_astar_exact_global_top1_and_top4_vs_greedy() -> None:
 
     # A* has 0/250 mismatches AND saves substantial scoring work vs 84 brute-force nodes/trial
     assert total_scored_astar / n_trials < 55.0
-    # Greedy exhibits genuine search error (validating Corollary 13.12.2 caveat!)
+    # Greedy exhibits genuine search error (cf. §5.1, Appendix A Suite E)!
     assert greedy_mismatches > 15
 
 

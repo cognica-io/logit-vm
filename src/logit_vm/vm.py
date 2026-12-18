@@ -49,9 +49,9 @@ from logit_vm.semiring import (
 
 @dataclass
 class VMState:
-    """Mutable execution state s = (pc, rho, M_tau, omega, sigma_ep) (§3.3).
+    """Mutable execution state s = (pc, rho, M_tau, omega, sigma_ep) (§3).
 
-    Supports copy-on-write `.fork()` for isolated interactive beam compilation (§5.1.2, Prop. 13.8.1).
+    Supports copy-on-write `.fork()` for isolated interactive beam compilation (§5.1).
     Forked states execute in speculative mode by default so branch-local COMMITs remain isolated
     from the live database backend until a selected program is explicitly evaluated or committed.
     """
@@ -94,7 +94,7 @@ class VMState:
 
 @dataclass(frozen=True)
 class CachedEpisode:
-    """Epoch-versioned cached episode E_e = (omega_e / trie_e, tau_e) (§6.0, Def. 6.0.1)."""
+    """Epoch-versioned cached episode E_e = (omega_e / trie_e, tau_e) (§4.3, §6.1)."""
 
     epoch: int
     omega: Mapping[Any, float]
@@ -121,7 +121,7 @@ class CachedEpisode:
 
 
 class EpisodeCache:
-    """Deterministic epoch-aware cache preserving Proposition 6.0.2 semantics."""
+    """Deterministic epoch-aware cache preserving Proposition 6.1.1 operational semantics."""
 
     def __init__(self) -> None:
         self._entries: dict[str, CachedEpisode] = {}
@@ -146,7 +146,7 @@ class EpisodeCache:
 
 
 class LogitVM:
-    """Deterministic small-step virtual machine over typed logit-valued relations (§3–§4, §7)."""
+    """Deterministic small-step virtual machine over typed logit-valued relations (§3–§4, §6.1)."""
 
     def __init__(
         self,
@@ -222,7 +222,7 @@ class LogitVM:
         return new_epoch
 
     def step(self, state: VMState, inst: Instruction) -> VMState:
-        """Small-step deterministic transition delta(s, a) -> s' (§3.5)."""
+        """Small-step deterministic transition delta(s, a) -> s' (§3)."""
         if state.halted:
             return state
 
@@ -580,7 +580,7 @@ class LogitVM:
         initial_state: VMState | None = None,
         verify_types: bool = True,
     ) -> VMState:
-        """Deterministically evaluate `program` on current backend state M_tau (Theorem 7.3.1)."""
+        """Deterministically evaluate `program` on current backend state M_tau (Proposition 6.1.1(3))."""
         if verify_types and self.type_context is not None:
             TypeChecker.verify(program, self.type_context)
 

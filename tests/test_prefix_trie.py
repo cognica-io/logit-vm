@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Tests for Prefix-Conditional Finite-State ACCUM_TRIE (Proposition 4.10.3)."""
+"""Tests for Prefix-Conditional Finite-State ACCUM_TRIE (Proposition 4.3.2)."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def _make_tokenizer() -> SimpleTokenizer:
 def test_prefix_trie_rejects_raw_bool_relation() -> None:
     tok = _make_tokenizer()
     bool_rel = LogitRelation.boolean_embedding([" Mark Zuckerberg"])
-    with pytest.raises(LVMTypeError, match="Typing Rule 2.3.1"):
+    with pytest.raises(LVMTypeError, match="Typing Rule 2.2.1"):
         PrefixTrieACCUM.from_relation(bool_rel, tok)
 
 

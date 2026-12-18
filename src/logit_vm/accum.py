@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Baseline-shifted ACCUM (Thm 2.5.1) and Prefix-Conditional Finite-State ACCUM_TRIE (§4.9–4.10)."""
+"""Baseline-shifted ACCUM (Thm 2.3.1) and Prefix-Conditional Finite-State ACCUM_TRIE (§2.3, §4.3)."""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ class SimpleTokenizer:
 
 
 # ---------------------------------------------------------------------------
-# Single-Slot Baseline-Shifted ACCUM (Theorem 2.5.1, §4.9)
+# Single-Slot Baseline-Shifted ACCUM (Theorem 2.3.1, §2.3)
 # ---------------------------------------------------------------------------
 
 
@@ -100,17 +100,17 @@ def accum_sparse(
     mode: SemiringMode = SemiringMode.MAX_PLUS,
     max_magnitude: float | None = None,
 ) -> dict[Y, float]:
-    """Single-slot baseline-shifted ACCUM returning sparse strictly-real deltas (§4.9, Thm 2.5.1).
+    """Single-slot baseline-shifted ACCUM returning sparse strictly-real deltas (§2.3, Thm 2.3.1).
 
     For each y in output_domain:
       Delta_omega(y) = ((+) _{x in C_y} (R(x) + psi(x, y))) - e_null   if C_y != empty
                        0.0                                              if C_y == empty
 
-    Enforces Typing Rule 2.3.1: `rel` must be RelationKind.EVIDENCE (not raw BOOL).
+    Enforces Typing Rule 2.2.1: `rel` must be RelationKind.EVIDENCE (not raw BOOL).
     """
     if rel.kind is not RelationKind.EVIDENCE:
         raise LVMTypeError(
-            "Typing Rule 2.3.1 violated: ACCUM requires RelationKind.EVIDENCE. "
+            "Typing Rule 2.2.1 violated: ACCUM requires RelationKind.EVIDENCE. "
             "Apply CALIBRATE_BOOL or SCORE_* before ACCUM."
         )
 
@@ -142,7 +142,7 @@ def accum_canonical_vector(
     """O(|supp(R)|) sparse canonical ACCUM directly into a NumPy delta vector."""
     if rel.kind is not RelationKind.EVIDENCE:
         raise LVMTypeError(
-            "Typing Rule 2.3.1 violated: ACCUM requires RelationKind.EVIDENCE."
+            "Typing Rule 2.2.1 violated: ACCUM requires RelationKind.EVIDENCE."
         )
 
     out = np.zeros(vocab_size, dtype=np.float64)
@@ -158,12 +158,12 @@ def accum_canonical_vector(
 
 
 # ---------------------------------------------------------------------------
-# Prefix-Conditional Finite-State Multi-Token ACCUM_TRIE (§4.10)
+# Prefix-Conditional Finite-State Multi-Token ACCUM_TRIE (§4.3)
 # ---------------------------------------------------------------------------
 
 
 class EpisodePhase(str, Enum):
-    """Deterministic episode automaton state (Definition 4.10.2)."""
+    """Deterministic episode automaton state (Definition 4.3.1)."""
 
     ARMED = "armed"
     ACTIVE = "active"
@@ -172,12 +172,12 @@ class EpisodePhase(str, Enum):
 
 @dataclass
 class PrefixTrieACCUM(Generic[X]):
-    """Deterministic Max-Plus Prefix-Trie Transducer for multi-token generation (§4.10).
+    """Deterministic Max-Plus Prefix-Trie Transducer for multi-token generation (§4.3).
 
     Compiled on-the-fly from a calibrated evidence relation + surface-form strings +
     the model's tokenizer (zero per-entity learned parameters -> zero-shot COMMIT support!).
 
-    Guarantees (Proposition 4.10.3):
+    Guarantees (Proposition 4.3.2):
     - Discourse isolation while ARMED and slot_triggered == False (emits 0).
     - Exact shared-prefix disambiguation via Max-Plus edge propagation.
     - Bounded termination into CONSUMED (emits 0 forever -> 0 repetition loops).
@@ -215,7 +215,7 @@ class PrefixTrieACCUM(Generic[X]):
         """Deterministically compile Rel_ev into a Max-Plus prefix-trie FST."""
         if rel.kind is not RelationKind.EVIDENCE:
             raise LVMTypeError(
-                "Typing Rule 2.3.1 violated: ACCUM_TRIE requires RelationKind.EVIDENCE."
+                "Typing Rule 2.2.1 violated: ACCUM_TRIE requires RelationKind.EVIDENCE."
             )
 
         trie = cls(

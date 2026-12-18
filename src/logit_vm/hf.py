@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""HuggingFace Transformers & Gemma 4 integration for Logit Virtual Machines (§4.10, §6, §14.7).
+"""HuggingFace Transformers & Gemma 4 integration for Logit Virtual Machines (§4.3, §6, §11.1).
 
 Provides:
 - `HFTokenizerAdapter`: production `TokenizerProtocol` wrapper for Gemma 4's 262K SentencePiece/BPE
@@ -258,17 +258,17 @@ class HFTokenizerAdapter:
 
 
 # ---------------------------------------------------------------------------
-# Real Transformer Hidden-State Trigger & Compiler Modules (§6.0, §13)
+# Real Transformer Hidden-State Trigger & Compiler Modules (§6.1, §10)
 # ---------------------------------------------------------------------------
 
 
 class HiddenStateSlotTrigger(nn.Module):
-    """State-conditioned slot trigger Trigger_theta(h_t[, h_t - h_{t-1}]) over real Transformer hidden states (§6.0).
+    """State-conditioned slot trigger Trigger_theta(h_t[, h_t - h_{t-1}]) over real Transformer hidden states (§6.1).
 
     Takes the last-layer hidden representation `h_t` of shape `(..., hidden_dim)`. When
     `use_delta=True`, concatenates `[LayerNorm(h_t), LayerNorm(h_t - h_{t-1})]` so the
     temporal difference cancels global user-instruction prompt shifts during free-form
-    mid-generation decoding (§14.7).
+    mid-generation decoding (§11.1).
     """
 
     def __init__(
@@ -338,7 +338,7 @@ class HiddenStateSlotTrigger(nn.Module):
 
 
 class HiddenStateProgramCompiler(nn.Module):
-    """Normalized log_softmax typed compiler reading real Transformer prompt hidden states (§5.3, §13.1)."""
+    """Normalized log_softmax typed compiler reading real Transformer prompt hidden states (§5.1, §10.1)."""
 
     def __init__(
         self,
@@ -361,7 +361,7 @@ class HiddenStateProgramCompiler(nn.Module):
 
 
 class FactoredHiddenStateCompiler(nn.Module):
-    """Two-step normalized log_softmax hierarchical compiler over real Transformer hidden states (§5.3, §13.1).
+    """Two-step normalized log_softmax hierarchical compiler over real Transformer hidden states (§5.1, §10.1).
 
     Factorizes program selection into:
       Step 0: NOOP (index 0) vs. branch a in {0..num_step0-1} (e.g. field / query template)
@@ -448,13 +448,13 @@ def pack_hidden_sequences(sequences: Sequence[Tensor], *, max_len: int | None = 
 
 
 class AttentionFactoredHiddenStateCompiler(nn.Module):
-    """Per-step attention-pooled 2-step normalized log_softmax compiler over token hidden sequences (§5.3, §13.1).
+    """Per-step attention-pooled 2-step normalized log_softmax compiler over token hidden sequences (§5.1, §10.1).
 
     Consumes packed prompt token hidden sequences `[B, L, H + 1]` (from `pack_hidden_sequences`).
     Each compiler step learns its own attention query (`q0` for Step 0 NOOP/field, `q1` for Step 1
     entity/argument), preventing mean-pooling dilution of single entity tokens and enabling both
     unseen-paraphrase generalization and zero-shot compositional `(field, entity)` generalization
-    under exact Best-First A* compilation (§14.7).
+    under exact Best-First A* compilation (§11.1).
     """
 
     def __init__(
@@ -532,7 +532,7 @@ def pack_multilayer_sequences(
 
 
 class MultiStepAttentionCompiler(nn.Module):
-    """D-step hierarchical sequence-attention normalized log_softmax compiler (§5.3, §13.1, §14.8).
+    """D-step hierarchical sequence-attention normalized log_softmax compiler (§5.1, §10.1, §11.1).
 
     Scales typed neural compilation to large multi-table schemas of size `1 + prod(branch_sizes)`:
       - Index 0: NOOP HALT
@@ -677,7 +677,7 @@ class MeanPoolSequenceHead(nn.Module):
 
 
 class CountPriorHead(nn.Module):
-    """Neural conditional cardinality head predicting R_q^+ from prompt hidden states (§3.4, §14.10).
+    """Neural conditional cardinality head predicting R_q^+ from prompt hidden states (§3, §5.2, §11.3).
 
     Operates on Layer 20/26 prompt hidden vectors (where query intent and plurality are sharpest),
     predicting a distribution over discrete cardinality buckets (e.g. `(1.0, 3.0, 8.0)`) and
@@ -732,7 +732,7 @@ class CountPriorHead(nn.Module):
 
 
 class IntensiveCountPriorHead(nn.Module):
-    """Intensive log-multiplier cardinality head R_q(tau) = R_base(T_tau) * exp(eta(h_q)) (§3.4, §13.7.1).
+    """Intensive log-multiplier cardinality head R_q(tau) = R_base(T_tau) * exp(eta(h_q)) (§5.2, §10.2).
 
     Predicts a bounded intensive log-multiplier `eta in [-max_log_mult, +max_log_mult]` over an
     epoch-maintained catalog baseline (either a 1:N `CATALOG_FANOUT` or a `RATE * N_scope(T_tau)`).
@@ -802,7 +802,7 @@ class IntensiveCountPriorHead(nn.Module):
 
 
 class WitnessVerifier(nn.Module):
-    """Post-seek <0.1ms deterministic witness verifier VERIFY_WITNESS -> pi_ans in [0, 1] (§3.4, Thm 7.5.3).
+    """Post-seek <0.1ms deterministic witness verifier VERIFY_WITNESS -> pi_ans in [0, 1] (§5.2, Thm 6.2.3).
 
     Eliminates 1-doc adversarial false-positive collisions WITHOUT serializing witness text
     into the LLM prompt and WITHOUT an extra Transformer forward pass. Combines:
@@ -810,7 +810,7 @@ class WitnessVerifier(nn.Module):
          witness embedding `u_{d*}` (projected into a shared lightweight verification subspace),
       2. The 7 scale-invariant structural diagnostics `phi_diag` from `DiagBundle`,
       3. Held-out calibrated verifier temperature `T_ver` and collection ceiling `omega_col`
-         (strictly respecting Calibration Separation §13.14).
+         (strictly respecting held-out calibration separation, §10.1, §11.3).
     """
 
     def __init__(
@@ -1001,7 +1001,7 @@ class WitnessVerifier(nn.Module):
         fit_deadzone: bool = False,
         min_pos_gate: float = 0.70,
     ) -> float:
-        """Calibrate held-out (T_ver, bias[, deadzone_eta]) on a disjoint split (§13.14)."""
+        """Calibrate held-out (T_ver, bias[, deadzone_eta]) on a disjoint split (§10.1, §11.3)."""
         self.eval()
         self._np_cache = None
         raw = self.forward(h_q_val, u_w_val, diag_val).cpu().tolist()
@@ -1086,7 +1086,7 @@ def train_signed_counterfactual_verifier(
     weight_decay: float = 1e-2,
     lam_exec_residual: float = 1.0,
 ) -> list[float]:
-    """Train WitnessVerifier under Signed Counterfactual Snapshots D_cf^{+-} without DB gradients (§13.7).
+    """Train WitnessVerifier under Signed Counterfactual Snapshots D_cf^{+-} without DB gradients (§10.1).
 
     Combines:
       1. Binary answerability BCE on positive (M^+) and 1-doc adversarial collision (M^-) snapshots,
@@ -1138,7 +1138,7 @@ def train_hidden_state_trigger(
     pos_weight: float = 3.0,
     weight_decay: float = 1e-2,
 ) -> list[float]:
-    """Train HiddenStateSlotTrigger with weighted BCE + false-trigger cost penalty (§13.13)."""
+    """Train HiddenStateSlotTrigger with weighted BCE + false-trigger cost penalty (§6.1, §10)."""
     opt = torch.optim.AdamW(trigger.parameters(), lr=lr, weight_decay=weight_decay)
     pw = torch.tensor(pos_weight, device=hidden_states.device, dtype=torch.float32)
     losses: list[float] = []
@@ -1166,7 +1166,7 @@ def train_hidden_state_trigger(
 
 @dataclass(frozen=True)
 class StepRecord:
-    """Per-token execution trace auditing base vs. LVM-fused decoding (§15.6)."""
+    """Per-token execution trace auditing base vs. LVM-fused decoding (§12.1)."""
 
     step: int
     token_id: int
@@ -1202,7 +1202,7 @@ class LVMGenerationTrace:
 
 
 # ---------------------------------------------------------------------------
-# Epoch-Versioned Typed KV Register Memory for Hybrid LVM Execution (§16.3)
+# Epoch-Versioned Typed KV Register Memory for Hybrid LVM Execution (Remark 4.3.3, §11.2)
 # ---------------------------------------------------------------------------
 
 
@@ -1228,7 +1228,7 @@ def format_kv_register_block(
 
 @dataclass
 class TypedKVRegister:
-    """Epoch-versioned pre-encoded Transformer KV cache for deep multi-record reasoning (§16.3).
+    """Epoch-versioned pre-encoded Transformer KV cache for deep multi-record reasoning (Remark 4.3.3, §11.2).
 
     Stores live KV tensors computed once per `(key, epoch)` and supports fast copy-on-write
     `.clone_cache()` across queries within the same transaction epoch, while invalidating
@@ -1248,7 +1248,7 @@ class TypedKVRegister:
 
 
 class KVRegisterCache:
-    """Epoch-aware cache of compiled TypedKVRegister blocks (invalidated on COMMIT, §8.2, §16.3)."""
+    """Epoch-aware cache of compiled TypedKVRegister blocks (invalidated on COMMIT, §7.1, §11.2)."""
 
     def __init__(self) -> None:
         self._entries: dict[str, TypedKVRegister] = {}
@@ -1400,7 +1400,7 @@ class PrefixTrieLogitsProcessor:
         )
         vocab_n = int(logits.shape[-1])
         if tau_eff != 1.0 or eps_eff > 0.0:
-            # Answerability-Coupled Mixture-Prior Tempered PoE (Revised Theorem 6.2.3, eq. 6.3):
+            # Answerability-Coupled Mixture-Prior Tempered PoE (Theorem 6.2.3, eq. 6.3):
             #   tau(u) = 1 + u * (tau_llm - 1), eps(u) = u * eps_ood, gamma(u) = 1 / (1 + u * r)
             #   l_tilde(v) = log((1 - eps(u)) * softmax(l / tau(u))(v) + eps(u) / |V_allowed|)
             # Recovers exact base distribution continuously as u -> 0+.
@@ -1713,7 +1713,7 @@ class HFLVMRunner:
         relation_name: str = "vm_reg",
         cache: KVRegisterCache | None = None,
     ) -> TypedKVRegister:
-        """Encode typed DB records into an epoch-versioned Transformer KV cache (§16.3).
+        """Encode typed DB records into an epoch-versioned Transformer KV cache (Remark 4.3.3, §11.2).
 
         If `cache` already holds a `TypedKVRegister` for `(key, epoch)`, returns it immediately
         without re-running the Transformer prefill pass.
@@ -1798,7 +1798,7 @@ class HFLVMRunner:
         Supports three execution modes seamlessly:
         - Baseline (`episode=None, kv_register=None`)
         - Output-space grounding (`episode=trie, kv_register=None`)
-        - Dual-Channel Hybrid (§16.3: `kv_register=reg` for multi-layer reasoning + `episode=trie`
+        - Dual-Channel Hybrid (§11.2: `kv_register=reg` for multi-layer reasoning + `episode=trie`
           for deterministic post-COMMIT entity realization)
         """
         prompt_text = self._prepare_prompt_text(
@@ -1971,7 +1971,7 @@ class HFLVMRunner:
         enable_thinking: bool = False,
         stop_strings: Sequence[str] = (),
     ) -> LVMGenerationTrace:
-        """Convenience wrapper for dual-channel Hybrid LVM execution (KV Register + ACCUM_TRIE, §16.3)."""
+        """Convenience wrapper for dual-channel Hybrid LVM execution (KV Register + ACCUM_TRIE, §11.2)."""
         return self.generate_with_episode(
             prompt_or_messages,
             episode=episode,

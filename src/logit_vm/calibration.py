@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Calibration, epoch-versioned statistics T_tau, and correlated evidence pooling (§2.3, §4.2, §4.8, §8.2)."""
+"""Calibration, epoch-versioned statistics T_tau, and correlated evidence pooling (§2.2, §4.1–4.2, §7.1)."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def tokenize_lexical_terms(text: str) -> list[str]:
 
 
 class CountPriorMode(str, Enum):
-    """Typed extensive/intensive count-prior interface decoupling SQL/ISA from LIMIT k (Prop. 3.25(ii))."""
+    """Typed extensive/intensive count-prior interface decoupling SQL/ISA from LIMIT k (Jeong, 2026, Prop. 2.14(ii))."""
 
     AUTO = "auto"
     EXACT = "exact"
@@ -74,11 +74,11 @@ COUNT_PRIOR_PREVALENCE_BUCKETS: tuple[float, ...] = (1e-4, 3e-4, 1e-3, 3e-3, 1e-
 
 @dataclass(frozen=True)
 class CountPrior:
-    """Typed pre-execution count prior emitted by SET_COUNT_PRIOR and SQL query builders (§3.4, §7.5).
+    """Typed pre-execution count prior emitted by SET_COUNT_PRIOR and SQL query builders (§3, §4.2).
 
     Separates intensive query intent (`RATE`, `CATALOG_FANOUT`, `COLLECTION_CAL`, `PREVALENCE_BUCKET`)
     from extensive collection scale maintained in epoch stats `EpochStats` (`T_tau`), preventing
-    silent calibration rot across COMMITs (Jeong, 2026b, Prop. 3.25(ii)) and decoupling `R_q` from
+    silent calibration rot across COMMITs (Jeong, 2026, Prop. 2.14(ii)) and decoupling `R_q` from
     retrieval `LIMIT k`.
     """
 
@@ -180,7 +180,7 @@ class CountPrior:
         kappa: float = 2.5,
         scope: PopulationScope = PopulationScope.CORPUS,
     ) -> CountPrior:
-        """Linear Proposition 3.25(ii) rescaling: R_q(tau) = r_ref * (N_scope(tau) / n_ref)."""
+        """Linear Prop. 2.14(ii) rescaling (Jeong, 2026): R_q(tau) = r_ref * (N_scope(tau) / n_ref)."""
         return cls(
             r_q_plus=float(r_ref),
             kappa=kappa,
@@ -313,7 +313,7 @@ class CountPrior:
 
 @dataclass(frozen=True)
 class AnswerabilityVerdict:
-    """Post-seek witness answerability verdict emitted by VERIFY_WITNESS (§3.4, §7.5)."""
+    """Post-seek witness answerability verdict emitted by VERIFY_WITNESS (§3, §5.2, §6.2)."""
 
     pi_ans: float
     omega_col: float = 1.0
@@ -365,7 +365,7 @@ def calibrate_collection_ceiling(
     *,
     min_ceiling: float = 0.05,
 ) -> float:
-    """Estimate collection upper ceiling omega_col in (0, 1] on confident docs (Jeong, 2026b, Def 3.23)."""
+    """Estimate collection upper ceiling omega_col in (0, 1] on confident docs (Jeong, 2026, Def. 2.11)."""
     y = np.asarray(labels, dtype=np.float64)
     p = np.asarray(cond_probs, dtype=np.float64)
     if y.size == 0 or float(np.sum(p)) <= 1e-12:
@@ -378,7 +378,7 @@ def calibrate_verifier_temperature(
     raw_logits: Sequence[float],
     labels: Sequence[int | float],
 ) -> float:
-    """Fit scalar temperature T_ver > 0 minimizing Laplace-smoothed held-out NLL (§13.14)."""
+    """Fit scalar temperature T_ver > 0 minimizing Laplace-smoothed held-out NLL (§10.1, §11.3)."""
     lg = np.asarray(raw_logits, dtype=np.float64)
     y = np.asarray(labels, dtype=np.float64)
     if lg.size == 0:
@@ -404,7 +404,7 @@ def calibrate_verifier_platt(
     raw_logits: Sequence[float],
     labels: Sequence[int | float],
 ) -> tuple[float, float]:
-    """Fit 2-parameter held-out Platt calibration (T_ver, bias) minimizing binary NLL (§13.14).
+    """Fit 2-parameter held-out Platt calibration (T_ver, bias) minimizing binary NLL (§10.1, §11.3).
 
     Models P(A_q = 1 | z) = sigmoid((z + bias) / T_ver) on a strictly held-out calibration split,
     fixing any decision-threshold offset induced by class imbalance or execution-margin loss without
@@ -450,7 +450,7 @@ def calibrate_deadzone_threshold(
     min_pos_gate: float = 0.70,
     max_eta: float = 0.85,
 ) -> float:
-    """Fit held-out continuous deadzone threshold eta_0 in [0, max_eta] (Calibration Separation §13.14).
+    """Fit held-out continuous deadzone threshold eta_0 in [0, max_eta] (held-out calibration, §10.1, §11.3).
 
     Chooses the largest deadzone cutoff eta_0 such that the 5th-percentile positive probability
     p_pos_05 on the held-out calibration split retains at least `min_pos_gate` after ramping:
@@ -472,7 +472,7 @@ def log_loss_skill(
     labels: Sequence[int | float],
     prevalence: float,
 ) -> float:
-    """Normalized log-loss skill relative to constant-prevalence baseline (Jeong, 2026b, §6)."""
+    """Normalized log-loss skill relative to constant-prevalence baseline (§11; Jeong, 2026, §5.1)."""
     p = np.clip(np.asarray(probs, dtype=np.float64), 1e-12, 1.0 - 1e-12)
     y = np.asarray(labels, dtype=np.float64)
     pi = min(max(float(prevalence), 1e-12), 1.0 - 1e-12)
@@ -505,7 +505,7 @@ class ExponentialTiltCalibration:
 
     For `omega_col == 1.0`:
       LLR(d) = alpha_q * (s(d) - beta_q),  e_null = -alpha_q * beta_q.
-    For `0 < omega_col < 1.0` (revised §4.2 & From Scores to Evidence §2.5):
+    For `0 < omega_col < 1.0` (§4.2 & Jeong, 2026, §2.5):
       LLR(d) = logit(omega_col * sigmoid(alpha_q * s(d) - c_q)) - logit(R_q / N_scope),
       e_null = logit(omega_col * sigmoid(-c_q)) - logit(R_q / N_scope).
     """
@@ -550,7 +550,7 @@ class ExponentialTiltCalibration:
 
 @dataclass
 class EpochStats:
-    """Epoch-versioned database statistics and calibration cache T_tau (§3.1, §8.2).
+    """Epoch-versioned database statistics and calibration cache T_tau (§3, §7.1).
 
     Maintains extensive population counts `table_doc_counts`, 1:N catalog fanouts
     `relation_mean_fanouts` (`d_bar_rel(T_tau)`), and default collection rates so
@@ -620,7 +620,7 @@ def solve_count_constrained_newton(
     max_iter: int = 60,
     tol: float = 1e-12,
 ) -> tuple[float, float, float]:
-    """Safeguarded Newton-Raphson solver for count-constrained tilt (Jeong, 2026b, Procedure 3.14).
+    """Safeguarded Newton-Raphson solver for count-constrained tilt (§4.2; Jeong, 2026, §2.3, Thm 2.4).
 
     Solves:
         f(c) = sum_{d in matched} sigmoid(alpha_q * s_d - c) + n_unmatched * sigmoid(-c) - R_q / omega = 0
@@ -707,7 +707,7 @@ def fit_exponential_tilt_llr(
     epoch: int = 0,
     max_iter: int = 60,
 ) -> tuple[ExponentialTiltCalibration, dict[X, float]]:
-    """Solve count-constrained exponential-tilt calibration via Safeguarded Newton (Procedure 3.14).
+    """Solve count-constrained exponential-tilt calibration via Safeguarded Newton (§4.2; Jeong, 2026, Thm 2.4).
 
     Finds the unique `(beta_q, c_q)` and exact Newton variance sum `V_q = sum_j q_j(1 - q_j)` satisfying:
         sum_{d in D} sigmoid(alpha_q * s_d - c_q) = R_q / omega_col
@@ -738,7 +738,7 @@ def fit_exponential_tilt_llr(
     scaled = matched_vals / scale
     pos_vals = scaled[scaled > 0.0]
     if pos_vals.size >= 4:
-        # Upper-half dispersion is strictly scale-equivariant (Prop. 3.11) while remaining robust
+        # Upper-half dispersion is strictly scale-equivariant (Jeong, 2026, Prop. 2.8) while remaining robust
         # to bimodal low-scoring single-term noise clusters in large inverted indexes (e.g. N=10,000).
         med_pos = float(np.median(pos_vals))
         upper_pos = pos_vals[pos_vals >= med_pos]
@@ -747,7 +747,7 @@ def fit_exponential_tilt_llr(
         std_pos = float(np.std(pos_vals)) if pos_vals.size > 1 else 0.0
     # Scale-equivariant full-corpus dispersion (including n_unmatched zeros) prevents
     # degenerate alpha_q / e_null explosion when all matched docs share near-identical scores
-    # (strictly preserving Proposition 3.11 scale equivariance under s' = a * s).
+    # (strictly preserving Jeong, 2026, Prop. 2.8 scale equivariance under s' = a * s).
     # Combine the matched population with a point mass at zero without
     # materializing a corpus-sized array for a sparse query.
     std_all = 0.0
@@ -797,7 +797,7 @@ def calibrate_bool(
     rel: LogitRelation[X],
     gamma: float,
 ) -> LogitRelation[X]:
-    """CALIBRATE_BOOL(R, gamma): promote Rel_bool -> Rel_ev with positive gain gamma > 0 (§2.3, §4.8).
+    """CALIBRATE_BOOL(R, gamma): promote Rel_bool -> Rel_score with positive gain gamma > 0 (§2.2, §3).
 
     Eliminates Boolean erasure where raw {0, -inf} collides with neutral output delta 0.
     """
@@ -838,7 +838,7 @@ def score_relation_llr(
     `raw_scores` contains every match in the chosen population, including hits
     outside `rel`. Only the candidate support is emitted after fitting.
 
-    Enforces revised §4.2 boundary contracts explicitly:
+    Enforces §4.2 boundary contracts explicitly:
     - Empty scope (`corpus_size <= 0`) or non-positive count (`expected_relevant <= 0`):
       bypasses Newton solve and returns an empty suppressed relation with `boundary_status`.
     - Verified singleton (`corpus_size == 1`, `len(support_scores) == 1`, `expected_relevant == 1`,
@@ -1031,7 +1031,7 @@ def score_vector_tail_llr(
     bulk_mean: float | None = None,
     bulk_std: float | None = None,
 ) -> LogitRelation[X]:
-    """Tail-unit log-linear vector LLR scorer + DiagBundle (Jeong, 2026b, §4.8).
+    """Tail-unit log-linear vector LLR scorer + DiagBundle (Jeong, 2026, §3.5).
 
     Uses mean tail excess m_q = E[s - s_0 | s > s_0] to produce scale-equivariant
     slope 1/m_q without fragile Gaussian-background density ratios.
@@ -1121,9 +1121,9 @@ def pool_evidence(
     *,
     correlation: float = 0.0,
 ) -> LogitRelation[X]:
-    """POOL_EVIDENCE: correlation-attenuated LLR pooling over the union support (§4.2).
+    """POOL_EVIDENCE: correlation-attenuated LLR pooling over the union support (§4.1).
 
-    Implements n_eff / n = 1 / (1 + (n - 1) * r) from Jeong (2026b, Thm 5.8):
+    Implements n_eff / n = 1 / (1 + (n - 1) * r) from Jeong (2026, Thm 4.2):
       - r = 0 -> exact independent LLR sum
       - r -> 1 -> scale-neutral LLR mean
     Candidates missing from signal i receive signal i's calibrated non-match baseline e_null_i.
@@ -1215,7 +1215,7 @@ def pool_evidence(
 
 
 def effective_filter_pool_k(target_k: int, estimated_selectivity: float, margin: float = 2.0) -> int:
-    """Selectivity-compensated candidate pool size for filtered SEEK_VECTOR (§9.1, §14.6)."""
+    """Selectivity-compensated candidate pool size for filtered SEEK_VECTOR (§7.2, Appendix A Suite F)."""
     if target_k <= 0:
         raise ValueError(f"target_k must be positive, got {target_k}")
     if not (0.0 < estimated_selectivity <= 1.0):

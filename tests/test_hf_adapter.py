@@ -588,7 +588,7 @@ def test_count_prior_head_witness_verifier_and_coupled_processor() -> None:
     assert v_neg.pi_ans < 0.15
     assert v_pos.omega_col == pytest.approx(0.95)
 
-    # 3. PrefixTrieLogitsProcessor coupled Theorem 7.5.3 decoding blocks 1-doc hijack at pi_ans=0.05!
+    # 3. PrefixTrieLogitsProcessor coupled Theorem 6.2.3 decoding blocks 1-doc hijack at pi_ans=0.05!
     mock_tok = _MockHFTokenizer(_mock_vocab())
     adapter = HFTokenizerAdapter(mock_tok)
     rel = LogitRelation.from_evidence({"Mark Zuckerberg": 14.0}, e_null=-2.0, reliability=0.99)
@@ -631,7 +631,7 @@ def test_count_prior_head_witness_verifier_and_coupled_processor() -> None:
     fused_dz, _, _ = proc_dz.apply_step(weak_logits, generated_ids=[])
     assert int(torch.argmax(fused_dz).item()) == kevin_id
 
-    # 5. Revised Theorem 6.2.3 (eq. 6.3) in PrefixTrieLogitsProcessor:
+    # 5. Theorem 6.2.3 (eq. 6.3) in PrefixTrieLogitsProcessor:
     #    - Continuous gamma(u) = 1 / (1 + u * r) as u -> 0+ with correlation r = 0.5
     #    - All-zero sparse delta bypasses temperature/floor/gamma completely
     base_probs = torch.softmax(base_logits.float(), dim=-1)

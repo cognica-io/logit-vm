@@ -9,7 +9,7 @@
 Provides a drop-in compatible twin of `HFLVMRunner` (`LlamaCppLVMRunner`) backed by
 `libllama` via a lightweight C bridge (`_llama_bridge.c` -> `_llama_bridge.dylib`), enabling:
 - Full-vocabulary raw logit access (`float32[V]`) at every KV-cached decoding step for
-  exact `PrefixTrieACCUM` and Theorem 7.5.3 answerability-coupled logit fusion.
+  exact `PrefixTrieACCUM` and Theorem 6.2.3 answerability-coupled logit fusion.
 - Single-pass multi-layer prompt hidden-state extraction (native `llama_get_embeddings_layer_inp`
   with transparent `cb_eval` fallback) for neural compilers, `VERIFY_WITNESS`, `CountPrior`,
   and autonomous `WRITE`/`COMMIT` RL policies.
@@ -844,7 +844,7 @@ class LlamaCppLVMRunner:
         relation_name: str = "vm_reg",
         cache: KVRegisterCache | None = None,
     ) -> TypedKVRegister:
-        """Encode typed DB records into an epoch-versioned serialized `libllama` KV state (§16.3)."""
+        """Encode typed DB records into an epoch-versioned serialized `libllama` KV state (§11.2)."""
         if cache is not None:
             cached = cache.get(key, current_epoch=epoch)
             if cached is not None:
@@ -1093,7 +1093,7 @@ class LlamaCppLVMRunner:
         enable_thinking: bool = False,
         stop_strings: Sequence[str] = (),
     ) -> LVMGenerationTrace:
-        """Convenience wrapper for dual-channel Hybrid LVM execution (KV Register + ACCUM_TRIE, §16.3)."""
+        """Convenience wrapper for dual-channel Hybrid LVM execution (KV Register + ACCUM_TRIE, §11.2)."""
         return self.generate_with_episode(
             prompt_or_messages,
             episode=episode,

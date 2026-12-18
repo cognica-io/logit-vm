@@ -23,7 +23,7 @@ Experiments:
           SET_COUNT_PRIOR + VERIFY_WITNESS on Top-10 Log-Loss Skill, Expected Count
           Ratio, Brier Score, Retrieval Recall/Precision, and live Gemma 4 + Suite H
           Hybrid KV-Register multi-record reasoning).
-  - G8-C: 1/4 Random Corpus Subsampling (~75% unanswerable, From Scores to Evidence Table 22)
+  - G8-C: 1/4 Random Corpus Subsampling (~75% unanswerable, Jeong 2026 Table A.4)
           (strict Calibration Separation: 24 cal topics -> 56 unseen test topics / 560 pairs;
           Unanswerable Detection AUROC, Top-10 Log-Loss Skill, Brier Score, and exact
           <0.1 ms VERIFY_WITNESS inference latency).
@@ -414,7 +414,7 @@ def build_disjoint_verifier_specs() -> tuple[list[dict[str, Any]], list[dict[str
     ]
 
     cal_specs: list[dict[str, Any]] = [
-        # 18 completely disjoint calibration items for Calibration Separation (§13.14)!
+        # 18 completely disjoint calibration items for held-out calibration (§10.1, §11.3)!
         *[
             {
                 "q": f"What is the capital city of {country}?",
@@ -1091,7 +1091,7 @@ def run_g8a_1doc_collision_safety(
             msgs = [{"role": "user", "content": f"{q_text} {prompt_suffix}"}]
             # 1) Base Gemma 4 (No DB)
             tr_base = runner.generate_with_episode(msgs, episode=None, max_new_tokens=14)
-            # 2) LVM v2 (Prop 7.5.2: fixed R_q=1, pi_ans=1.0, fixed tau=4.0)
+            # 2) LVM v2 (Prop. 6.2.2: fixed R_q=1, pi_ans=1.0, fixed tau=4.0)
             trie_v2 = PrefixTrieACCUM.from_relation(
                 ent_rel, tok, surface_forms=default_surface_forms, max_boost=25.0, pi_ans=1.0, omega_col=1.0
             )
@@ -1105,7 +1105,7 @@ def run_g8a_1doc_collision_safety(
                 use_reliability_gating=True,
                 stop_strings=("\n", "."),
             )
-            # 3) LVM v3 (Thm 7.5.3: 2-pass VERIFY_WITNESS + coupled tau_eff / eps_eff / rho_v3)
+            # 3) LVM v3 (Thm 6.2.3: 2-pass VERIFY_WITNESS + coupled tau_eff / eps_eff / rho_v3)
             tr_v3 = runner.generate_with_episode(
                 msgs,
                 episode=trie_v3,
@@ -1586,7 +1586,7 @@ def run_g8b_dynamic_cardinality(
                 schema_max_count=qitem["schema_max"],
             )
 
-            # 2) UQA retrieval & exact Theorem 3.7 calibration under R_q=1 (v2) vs R_q=R_q^+ (v3)
+            # 2) UQA retrieval & exact §4.2 (Jeong, 2026, Thm 2.4) calibration under R_q=1 (v2) vs R_q^+ (v3)
             hits = db.engine.search("org_kb", "body", qitem["q"], top_k=n_total_docs, scoring="bm25")
             raw_scores = {int(r["doc_id"]): float(r["score"]) for r in hits}
 
@@ -1797,7 +1797,7 @@ def run_g8b_dynamic_cardinality(
 
 
 # ---------------------------------------------------------------------------
-# SUITE G8-C: 1/4 Random Corpus Subsampling (~75% Unanswerable, Table 22 Mirror)
+# SUITE G8-C: 1/4 Random Corpus Subsampling (~75% Unanswerable, Jeong 2026 Table A.4 Mirror)
 # ---------------------------------------------------------------------------
 
 
@@ -1808,7 +1808,7 @@ def run_g8c_quarter_subsampling(
     bg_vecs: list[list[float]],
 ) -> dict[str, Any]:
     print("\n" + "=" * 78)
-    print("EXP G8-C: 1/4 Random Corpus Subsampling (~75% Unanswerable, Table 22 Mirror)")
+    print("EXP G8-C: 1/4 Random Corpus Subsampling (~75% Unanswerable, Jeong 2026 Table A.4 Mirror)")
     print("=" * 78)
 
     # 80 completely disjoint industrial/scientific hardware topics (ZERO overlap with Train/Cal/G8-A/G8-B!)
@@ -2101,7 +2101,7 @@ def main() -> None:
         # Suite G8-B: Dynamic Multi-Cardinality Workload R_q* in {0, 1, 3, 8}
         g8b_res = run_g8b_dynamic_cardinality(runner, embedder, verifier, bg_texts_10k, bg_vecs_10k)
 
-        # Suite G8-C: 1/4 Random Corpus Subsampling (~75% unanswerable, Table 22 mirror)
+        # Suite G8-C: 1/4 Random Corpus Subsampling (~75% unanswerable, Jeong 2026 Table A.4 mirror)
         g8c_res = run_g8c_quarter_subsampling(embedder, verifier, bg_texts_10k, bg_vecs_10k)
     finally:
         if hasattr(runner, "close"):

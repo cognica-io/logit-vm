@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Normalized log_softmax typed neural compilation: Exact Best-First A* & Greedy (§5, §13.8–13.12)."""
+"""Normalized log_softmax typed neural compilation: Exact Best-First A* & Greedy (§5.1)."""
 
 from __future__ import annotations
 
@@ -24,10 +24,10 @@ def log_softmax_masked(
     raw_scores: Mapping[str, float],
     valid_ids: Sequence[str],
 ) -> dict[str, float]:
-    """Apply grammar masking and step-wise log_softmax normalization (§5.3).
+    """Apply grammar masking and step-wise log_softmax normalization (§5.1).
 
     Guarantees g_theta(a | ...) <= 0 for every valid fragment a in valid_ids,
-    ensuring partial prefix scores are exact finite admissible upper bounds (Thm 13.9.1).
+    ensuring partial prefix scores are exact finite admissible upper bounds (Prop. 5.1.1).
     """
     if not valid_ids:
         return {}
@@ -42,7 +42,7 @@ def log_softmax_masked(
 
 @dataclass(frozen=True)
 class Transition:
-    """Single well-typed grammar transition (q, a, q') in G_Gamma (§5.2)."""
+    """Single well-typed grammar transition (q, a, q') in G_Gamma (§5.1)."""
 
     fragment_id: str
     next_state: str
@@ -55,7 +55,7 @@ class Transition:
 
 
 class TypedGrammarProtocol(Protocol):
-    """Typed finite-state instruction grammar G_Gamma with interactive materialization (§5.1–5.2)."""
+    """Typed finite-state instruction grammar G_Gamma with interactive materialization (§5.1)."""
 
     @property
     def initial_state(self) -> str: ...
@@ -99,7 +99,7 @@ class FiniteStateGrammar:
         out: list[Transition] = list(self._static.get(state, ()))
         if self._materializer is not None:
             out.extend(self._materializer(state, vm_state))
-        # Deterministic total tie-breaking order (<) by fragment_id (§5.4)
+        # Deterministic total tie-breaking order (<) by fragment_id (§5.1)
         out.sort(key=lambda t: t.fragment_id)
         return tuple(out)
 
@@ -154,7 +154,7 @@ def _noop_candidate(vm: LogitVM | None, state: VMState | None) -> CompiledCandid
 
 @dataclass
 class CompilationStats:
-    """Execution and pruning telemetry for compiler search (Prop. 13.8.1, Thm 13.9.1)."""
+    """Execution and pruning telemetry for compiler search (Prop. 5.1.1)."""
 
     nodes_scored: int = 0
     nodes_pruned: int = 0
@@ -173,14 +173,14 @@ class _HeapItem:
 
 
 class AStarCompiler:
-    """Exact Best-First A* Global Compiler over normalized log_softmax grammars (§5.4, §13.9).
+    """Exact Best-First A* Global Compiler over normalized log_softmax grammars (§5.1).
 
     Because every valid step score satisfies g_theta <= 0 and step_cost >= 0,
     the partial prefix score U(P_{<i}) = S_theta^cost(P_{<i}) is an exact finite
     admissible upper bound on all completions. Popping the first B accepting nodes
-    returns the exact deterministic global top-B set B_theta(x) (Theorem 13.9.1),
+    returns the exact deterministic global top-B set B_theta(x) (Proposition 5.1.1),
     whose top-1 strictly equals the zero-temperature limit of annealed training
-    (Corollary 13.12.2).
+    (§5.1, Appendix A Suite E).
     """
 
     def __init__(
@@ -242,7 +242,7 @@ class AStarCompiler:
             item = heapq.heappop(pq)
             u = -item.neg_upper_bound
 
-            # Theorem 13.9.1: beta_k is strictly from k ALREADY-COMPLETED programs
+            # Proposition 5.1.1: beta_k is strictly from k ALREADY-COMPLETED programs
             if len(completed) >= k and u < beta_k:
                 stats.nodes_pruned += len(pq) + 1
                 break
@@ -286,7 +286,7 @@ class AStarCompiler:
                     stats.nodes_pruned += 1
                     continue
 
-                # Interactive Chain-of-Instruction: copy-on-write partial DB step (§5.1.2, Prop. 13.8.1)
+                # Interactive Chain-of-Instruction: copy-on-write partial DB step (§5.1, §11.7)
                 next_vm = item.vm_state
                 next_insts = item.instructions
                 if tr.instruction is not None:
@@ -308,7 +308,7 @@ class AStarCompiler:
                 )
 
         if not completed:
-            # Theorem 5.5.1: guaranteed fallback to distinguished well-typed NOOP HALT
+            # §5.1: guaranteed fallback to distinguished well-typed NOOP HALT
             stats.fell_back_to_noop = True
             completed.append(_noop_candidate(vm, start_vm))
         return completed, stats
@@ -326,7 +326,7 @@ class AStarCompiler:
 
 
 class GreedyCompiler:
-    """Fast step-wise greedy approximation compiler (§5.4, Corollary 13.12.2 caveat)."""
+    """Fast step-wise greedy approximation compiler (§5.1; cf. Appendix A Suite E)."""
 
     def __init__(
         self,

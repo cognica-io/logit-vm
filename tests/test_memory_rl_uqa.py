@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Unit tests for autonomous multi-turn transactional memory WRITE/COMMIT RL (§13.15, §15.5)."""
+"""Unit tests for autonomous multi-turn transactional memory WRITE/COMMIT RL (§10.3, §11.5)."""
 
 from __future__ import annotations
 
@@ -229,7 +229,7 @@ def test_theorem_13_15_1_det_cf_rl_exact_zero_bias_vs_exhaustive_enumeration() -
 
 
 def test_theorem_13_15_1_det_cf_pg_zero_bias_with_active_dropout() -> None:
-    """Verify CRN train-mode Dropout rollouts preserve exact zero-bias Theorem 13.15.1 when dropout > 0."""
+    """Verify CRN train-mode Dropout rollouts preserve exact zero-bias Theorem 10.3.1 when dropout > 0."""
     torch.manual_seed(23)
     rng = np.random.default_rng(23)
     turns = (

@@ -73,13 +73,13 @@ COMPILER_TAP_LAYERS: tuple[int, ...] = (12, 20, 26, 32)
 
 
 # =============================================================================
-# BOUNDARY #1: SUITE H — Hybrid Epoch-Cached KV-Register + ACCUM_TRIE (§16.3)
+# BOUNDARY #1: SUITE H — Hybrid Epoch-Cached KV-Register + ACCUM_TRIE (Remark 4.3.3, §11.2)
 # =============================================================================
 
 
 def run_h1_multi_record_reasoning_ablation(runner: HFLVMRunner) -> dict[str, Any]:
     print("\n" + "=" * 78)
-    print("EXP H1: Multi-Record Arithmetic & Comparison 4-Way Ablation (Overcoming Remark 4.10.4)")
+    print("EXP H1: Multi-Record Arithmetic & Comparison 4-Way Ablation (Overcoming Remark 4.3.3)")
     print("=" * 78)
     tok = runner.tokenizer_adapter
 
@@ -166,7 +166,7 @@ def run_h1_multi_record_reasoning_ablation(runner: HFLVMRunner) -> dict[str, Any
 
             # 1. Base Gemma 4
             tr_base = runner.generate_with_episode(msgs, episode=None, max_new_tokens=44)
-            # 2. Output-Only ACCUM_TRIE (step-0 output boost, NO KV register -> Remark 4.10.4 boundary!)
+            # 2. Output-Only ACCUM_TRIE (step-0 output boost, NO KV register -> Remark 4.3.3 boundary!)
             tr_out = runner.generate_with_episode(
                 msgs,
                 episode=trie_out,

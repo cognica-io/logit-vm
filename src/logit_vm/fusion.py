@@ -4,7 +4,7 @@
 # Copyright (c) 2023-2026 Cognica, Inc.
 #
 
-"""Prior-subtracted correlation-tempered PoE fusion (§6.4, Thm 7.5.1) and sound signed pruning (§9.5)."""
+"""Prior-subtracted correlation-tempered PoE fusion (§6.2, Thm 6.2.1) and sound signed pruning (§7.3)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from numpy.typing import ArrayLike, NDArray
 
 
 def correlation_tempering(correlation: float) -> float:
-    """Effective evidence tempering gamma_eff = 1 / (1 + r) for 2-expert fusion (Thm 7.5.1)."""
+    """Effective evidence tempering gamma_eff = 1 / (1 + r) for 2-expert fusion (Thm 6.2.1)."""
     if not (0.0 <= correlation < 1.0):
         raise ValueError(f"correlation r must lie in [0, 1), got {correlation!r}")
     return 1.0 / (1.0 + correlation)
@@ -29,13 +29,13 @@ def fuse_logits(
     correlation: float = 0.0,
     log_prior: ArrayLike | None = None,
 ) -> NDArray[np.float64]:
-    """Prior-subtracted, correlation-tempered logit fusion (§6.4, Theorem 7.5.1).
+    """Prior-subtracted, correlation-tempered logit fusion (§6.2, Theorem 6.2.1).
 
         l_final(y) = log P_0(y) + gamma_eff * ((l_model(y) - log P_0(y)) + omega_db(y))
 
     where gamma_eff = 1 / (1 + r) and omega_db is strictly prior-free and baseline-shifted.
     When db_delta is identically zero (no active DB episode), returns model_logits unchanged
-    (Proposition 6.0.2).
+    (§6.1, Proposition 6.1.1).
     """
     lm = np.asarray(model_logits, dtype=np.float64)
     db = np.asarray(db_delta, dtype=np.float64)
@@ -69,7 +69,7 @@ def mixture_prior_tempered_log_probs(
     llm_temperature: float = 1.0,
     ood_floor_eps: float = 0.0,
 ) -> NDArray[np.float64]:
-    """Mixture-Prior Tempered Log-Probabilities for open-world 262K-vocab LLMs (§7.5, §14.7).
+    """Mixture-Prior Tempered Log-Probabilities for open-world 262K-vocab LLMs (Prop. 6.2.2, §11.1).
 
         l_tilde(v) = log((1 - eps) * softmax(l_model / tau_llm)(v) + eps / |V|)
 
@@ -110,7 +110,7 @@ def fuse_logits_tempered_poe(
     correlation: float = 0.0,
     reliability: float = 1.0,
 ) -> NDArray[np.float64]:
-    """Open-world Mixture-Prior Tempered PoE fusion with H_0 reliability attenuation (§7.5, §14.7).
+    """Open-world Mixture-Prior Tempered PoE fusion with H_0 reliability attenuation (Prop. 6.2.2, §11.1).
 
         l_final(v) = gamma_eff * (l_tilde_model(v) + reliability * omega_db(v))
 
@@ -162,7 +162,7 @@ def answerability_coupled_params(
     max_p_cond: float = 1.0,
     deadzone_eta: float = 0.0,
 ) -> tuple[float, float, float]:
-    """Compute answerability-coupled (tau_eff, eps_eff, rho_rel_v3) (Theorem 7.5.3).
+    """Compute answerability-coupled (tau_eff, eps_eff, rho_rel_v3) (Theorem 6.2.3).
 
         pi_tilde             = clip((pi_ans - eta_0) / (1 - eta_0), 0, 1)
         tau_eff(pi_tilde)    = 1 + pi_tilde * (tau_llm - 1)
@@ -171,7 +171,7 @@ def answerability_coupled_params(
 
     Creates a superlinear defense barrier against 1-doc adversarial false-positive collisions:
     for pi_ans <= eta_0, pi_tilde = 0 restores exact untempered base neutrality even when
-    base margin Delta_base ~ 0; as pi_ans -> 1, recovers exact Proposition 7.5.2.
+    base margin Delta_base ~ 0; as pi_ans -> 1, recovers exact Proposition 6.2.2.
     """
     pi_gate = answerability_deadzone_ramp(pi_ans, deadzone_eta=deadzone_eta)
     if not math.isfinite(llm_temperature) or llm_temperature <= 0.0:
@@ -271,13 +271,13 @@ def stable_argmax(logits: ArrayLike) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Sound Signed Top-1 Exact Pruning (Theorem 9.5.1, Corollaries 9.5.2 & 9.5.3)
+# Sound Signed Top-1 Exact Pruning (Theorem 7.3.1, §7.3)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class PruningDecision:
-    """Result of evaluating Theorem 9.5.1 top-1 exact pruning condition."""
+    """Result of evaluating Theorem 7.3.1 top-1 exact pruning condition."""
 
     can_prune: bool
     top1_index: int
@@ -303,7 +303,7 @@ def can_prune_top1_signed(
     u_comp: float,
     l_leader: float,
 ) -> PruningDecision:
-    """Sound asymmetric signed top-1 pruning check (Theorem 9.5.1).
+    """Sound asymmetric signed top-1 pruning check (Theorem 7.3.1).
 
     Requires:
       Delta l(y_1) >= -l_leader  and  Delta l(y_c) <= u_comp  for all c != y_1.
@@ -329,7 +329,7 @@ def can_prune_top1_symmetric(
     *,
     max_abs_delta: float,
 ) -> PruningDecision:
-    """Symmetric signed top-1 pruning check: m > 2 * B (Corollary 9.5.2 / Cor. 5.2.3)."""
+    """Symmetric signed top-1 pruning check: m > 2 * B (§7.3, Theorem 7.3.1)."""
     return can_prune_top1_signed(
         current_logits,
         u_comp=max_abs_delta,
@@ -342,7 +342,7 @@ def can_prune_top1_nonnegative(
     *,
     u_comp: float,
 ) -> PruningDecision:
-    """One-sided pruning check (m > u_comp) valid ONLY when remaining deltas >= 0 (Corollary 9.5.3).
+    """One-sided pruning check (m > u_comp) valid ONLY when remaining deltas >= 0 (§7.3, Thm 7.3.1).
 
     Applies to baseline-shifted monotone positive scorers where Delta_omega(y) = alpha_q * s(y) >= 0,
     so l_leader = 0 holds identically.
